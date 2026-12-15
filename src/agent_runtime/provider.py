@@ -34,7 +34,7 @@ class ProviderPreset:
 PROVIDER_PRESETS: dict[str, ProviderPreset] = {
     "deepseek": ProviderPreset(
         base_url="https://api.deepseek.com",
-        default_model="deepseek-chat",
+        default_model="deepseek-flash",
         api_key_env="DEEPSEEK_API_KEY",
     ),
     "openai": ProviderPreset(
@@ -161,8 +161,10 @@ class OpenAICompatibleProvider:
         base_url: str,
         model: str,
         api_key: str = "",
-        timeout: float = 60.0,
+        timeout: float = 120.0,
         temperature: float | None = 0.0,
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ):
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -170,6 +172,8 @@ class OpenAICompatibleProvider:
         self.api_key = api_key
         self.timeout = timeout
         self.temperature = temperature
+        self.thinking = thinking
+        self.reasoning_effort = reasoning_effort
 
     async def complete(
         self,
@@ -184,6 +188,10 @@ class OpenAICompatibleProvider:
             payload["tools"] = _serialize_tools(tools)
         if self.temperature is not None:
             payload["temperature"] = self.temperature
+        if self.thinking is not None:
+            payload["thinking"] = {"type": "enabled" if self.thinking else "disabled"}
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
 
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -259,7 +267,9 @@ def create_provider(
     base_url: str | None = None,
     api_key: str | None = None,
     api_key_env: str | None = None,
-    timeout: float = 60.0,
+    timeout: float = 120.0,
+    thinking: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> OpenAICompatibleProvider:
     preset = PROVIDER_PRESETS.get(provider_name)
     resolved_base_url = base_url or (preset.base_url if preset else None)
@@ -284,6 +294,8 @@ def create_provider(
         model=resolved_model,
         api_key=resolved_key,
         timeout=timeout,
+        thinking=thinking,
+        reasoning_effort=reasoning_effort,
     )
 
 

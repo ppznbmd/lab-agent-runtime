@@ -31,6 +31,30 @@ def _add_provider_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=None, help="Override model ID.")
     parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     parser.add_argument("--api-key-env", default=None, help="Environment variable holding the API key.")
+    parser.add_argument(
+        "--thinking",
+        choices=("on", "off"),
+        default=None,
+        help="Explicitly enable or disable thinking mode (e.g. for deepseek-flash).",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=("low", "high", "max"),
+        default=None,
+        help="Optional reasoning effort level when thinking is enabled.",
+    )
+
+
+def _provider_from_args(args: argparse.Namespace):
+    thinking = None if args.thinking is None else (args.thinking == "on")
+    return create_provider(
+        args.provider,
+        model=args.model,
+        base_url=args.base_url,
+        api_key_env=args.api_key_env,
+        thinking=thinking,
+        reasoning_effort=args.reasoning_effort,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -239,12 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         report = asyncio.run(
             runner.run(
                 tasks,
-                provider_factory=lambda _t, _i: create_provider(
-                    args.provider,
-                    model=args.model,
-                    base_url=args.base_url,
-                    api_key_env=args.api_key_env,
-                ),
+                provider_factory=lambda _t, _i: _provider_from_args(args),
                 trials=args.trials,
             )
         )
@@ -302,12 +321,7 @@ def main(argv: list[str] | None = None) -> int:
         report = asyncio.run(
             runner.run(
                 tasks,
-                provider_factory=lambda _t, _i: create_provider(
-                    args.provider,
-                    model=args.model,
-                    base_url=args.base_url,
-                    api_key_env=args.api_key_env,
-                ),
+                provider_factory=lambda _t, _i: _provider_from_args(args),
                 trials=args.trials,
             )
         )
@@ -336,12 +350,7 @@ def main(argv: list[str] | None = None) -> int:
 
     store = StateStore(args.state_db)
     try:
-        provider = create_provider(
-            args.provider,
-            model=args.model,
-            base_url=args.base_url,
-            api_key_env=args.api_key_env,
-        )
+        provider = _provider_from_args(args)
         policy = ToolPolicy.read_only() if args.read_only else ToolPolicy()
 
         if args.command == "run":
