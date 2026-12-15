@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
+from .planner import PlanningMode
 from .provider import PROVIDER_PRESETS, create_provider
 from .state import StateStore
 from .tool_layer import ToolPolicy
@@ -36,6 +37,12 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--task", required=True, help="Task prompt for the agent.")
     _add_provider_args(run_p)
     run_p.add_argument("--max-steps", type=int, default=15, help="Maximum LLM loop steps.")
+    run_p.add_argument(
+        "--planning",
+        choices=[m.value for m in PlanningMode],
+        default=PlanningMode.NONE.value,
+        help="Planning strategy: none, upfront, or incremental.",
+    )
     run_p.add_argument("--command-timeout", type=float, default=30.0, help="Timeout in seconds for shell commands.")
     run_p.add_argument("--read-only", action="store_true", help="Restrict tools to read-only permissions.")
     run_p.add_argument("--trace-dir", default="runs", help="Directory to store JSONL traces.")
@@ -91,6 +98,9 @@ def _print_trace(path: Path) -> None:
             )
         elif kind == "tool_reused":
             print(f"         tool {ev['name']} (call_id={ev['call_id']}) -> REUSED from checkpoint")
+        elif kind in ("plan_created", "plan_updated", "plan_revised"):
+            extra = f" reason={ev['reason']!r}" if "reason" in ev else ""
+            print(f"         [{kind}] rev={ev.get('revision', 1)}{extra}")
         elif kind == "llm_error":
             print(f"[step {step}] llm_error: {ev['error']}")
         elif kind == "run_end":
@@ -110,6 +120,9 @@ def _print_result(result) -> None:
     )
     if result.trace_path:
         print(f"Trace:  {result.trace_path}")
+    if result.plan is not None:
+        print("\n--- Plan ---")
+        print(result.plan.render())
     if result.error:
         print(f"Error:  {result.error}", file=sys.stderr)
     if result.final_output:
@@ -163,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_steps=args.max_steps,
                 trace_dir=args.trace_dir,
                 state_store=store,
+                planning_mode=PlanningMode(args.planning),
             )
             result = asyncio.run(
                 runtime.run(args.task, workspace=str(Path(args.workspace).resolve()))

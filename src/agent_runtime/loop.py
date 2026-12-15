@@ -1,14 +1,24 @@
-"""Agent execution loop with step-level JSONL tracing and SQLite checkpoint/resume."""
+"""Agent execution loop with JSONL tracing, SQLite checkpoints/resume, and planning modes."""
 
 from __future__ import annotations
 
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
+from .planner import (
+    INCREMENTAL_PLANNING_INSTRUCTIONS,
+    UPFRONT_PLANNER_PROMPT,
+    PlanHolder,
+    PlanningMode,
+    TaskPlan,
+    parse_upfront_plan,
+    register_plan_tools,
+)
 from .provider import LLMProvider
 from .state import ExecutionState, StateStore, ToolExecutionRecord
-from .tool_layer import ToolExecutor
+from .tool_layer import ToolExecutor, ToolRegistry
 from .trace import TraceWriter
 from .types import Message, RunResult, ToolCall, ToolResult, Usage
 
@@ -18,7 +28,7 @@ When the task is complete and verified, reply with a concise summary of what you
 
 
 class AgentRuntime:
-    """Execution loop with tracing, SQLite state persistence, and mid-step crash recovery."""
+    """Execution loop with tracing, SQLite state persistence, mid-step recovery, and planning."""
 
     def __init__(
         self,
@@ -29,6 +39,7 @@ class AgentRuntime:
         max_steps: int = 15,
         trace_dir: Path | str | None = "runs",
         state_store: StateStore | None = None,
+        planning_mode: PlanningMode = PlanningMode.NONE,
     ):
         self.provider = provider
         self.tools = tools
@@ -36,6 +47,65 @@ class AgentRuntime:
         self.max_steps = max_steps
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
         self.state_store = state_store
+        self.planning_mode = planning_mode
+
+        self._active_state: ExecutionState | None = None
+        self._active_tracer: TraceWriter | None = None
+        self._plan_holder = PlanHolder(on_change=self._on_plan_change)
+
+        if self.planning_mode == PlanningMode.INCREMENTAL and isinstance(self.tools, ToolRegistry):
+            register_plan_tools(self.tools, self._plan_holder)
+
+    def _on_plan_change(self, event_name: str, plan: TaskPlan, meta: dict[str, Any]) -> None:
+        if self._active_state is not None:
+            self._active_state.plan = plan
+            if self.state_store is not None:
+                self.state_store.save_run_state(self._active_state)
+        if self._active_tracer is not None:
+            step = self._active_state.step if self._active_state is not None else 0
+            self._active_tracer.record(
+                event_name,
+                step=step,
+                revision=plan.revision,
+                plan=plan.to_dict(),
+                **meta,
+            )
+
+    def _effective_system_prompt(self) -> str:
+        if self.planning_mode == PlanningMode.INCREMENTAL:
+            return f"{self.system_prompt}\n{INCREMENTAL_PLANNING_INSTRUCTIONS}"
+        return self.system_prompt
+
+    async def _generate_upfront_plan(
+        self,
+        task: str,
+        state: ExecutionState,
+        tracer: TraceWriter | None,
+    ) -> TaskPlan:
+        started = time.perf_counter()
+        response = await self.provider.complete(
+            [
+                Message(role="system", content=UPFRONT_PLANNER_PROMPT),
+                Message(role="user", content=task),
+            ],
+            tools=(),
+        )
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        state.usage.add(response.usage)
+        plan = parse_upfront_plan(task, response.content)
+        state.plan = plan
+        self._plan_holder.plan = plan
+        if tracer:
+            tracer.record(
+                "plan_created",
+                step=0,
+                mode="upfront",
+                duration_ms=duration_ms,
+                usage=response.usage.to_dict(),
+                revision=plan.revision,
+                plan=plan.to_dict(),
+            )
+        return plan
 
     async def run(
         self,
@@ -47,11 +117,8 @@ class AgentRuntime:
         run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
         trace_path = (self.trace_dir / f"{run_id}.jsonl") if self.trace_dir else None
         tracer = TraceWriter(trace_path, run_id) if trace_path else None
+        system_prompt = self._effective_system_prompt()
 
-        messages: list[Message] = [
-            Message(role="system", content=self.system_prompt),
-            Message(role="user", content=task),
-        ]
         state = ExecutionState(
             run_id=run_id,
             task=task,
@@ -60,16 +127,14 @@ class AgentRuntime:
             max_steps=self.max_steps,
             provider_name=self.provider.name,
             model_name=self.provider.model,
-            system_prompt=self.system_prompt,
+            system_prompt=system_prompt,
             usage=Usage(),
             trace_path=str(trace_path) if trace_path else None,
             workspace=workspace,
         )
-
-        if self.state_store is not None:
-            self.state_store.save_run_state(state)
-            for idx, msg in enumerate(messages):
-                self.state_store.append_message(run_id, idx, msg)
+        self._active_state = state
+        self._active_tracer = tracer
+        self._plan_holder.plan = None
 
         tool_specs = self.tools.specs()
         if tracer:
@@ -78,9 +143,25 @@ class AgentRuntime:
                 provider=self.provider.name,
                 model=self.provider.model,
                 max_steps=self.max_steps,
+                planning_mode=self.planning_mode.value,
                 task=task,
                 tools=[t.name for t in tool_specs],
             )
+
+        user_content = task
+        if self.planning_mode == PlanningMode.UPFRONT:
+            plan = await self._generate_upfront_plan(task, state, tracer)
+            user_content = f"{task}\n\nFollow this upfront plan:\n{plan.render()}"
+
+        messages: list[Message] = [
+            Message(role="system", content=system_prompt),
+            Message(role="user", content=user_content),
+        ]
+
+        if self.state_store is not None:
+            self.state_store.save_run_state(state)
+            for idx, msg in enumerate(messages):
+                self.state_store.append_message(run_id, idx, msg)
 
         return await self._execute_loop(
             state=state,
@@ -111,6 +192,7 @@ class AgentRuntime:
                 usage=state.usage,
                 trace_path=state.trace_path,
                 error=state.error,
+                plan=state.plan,
             )
 
         if max_steps is not None:
@@ -122,6 +204,10 @@ class AgentRuntime:
         self.state_store.save_run_state(state)
 
         tracer = TraceWriter(state.trace_path, run_id) if state.trace_path else None
+        self._active_state = state
+        self._active_tracer = tracer
+        self._plan_holder.plan = state.plan
+
         if tracer:
             tracer.record(
                 "run_resume",
@@ -131,9 +217,6 @@ class AgentRuntime:
                 model=self.provider.model,
             )
 
-        # Mid-step recovery: if we crashed after recording an assistant message with
-        # tool_calls but before recording the matching tool-results message, finish
-        # only the pending tool calls and reuse any results already persisted.
         if messages and messages[-1].role == "assistant" and messages[-1].tool_calls:
             pending_calls = messages[-1].tool_calls
             completed = self.state_store.get_step_tool_results(run_id, state.step)
@@ -266,6 +349,7 @@ class AgentRuntime:
                     usage=state.usage,
                     trace_path=state.trace_path,
                     error=err_text,
+                    plan=state.plan,
                 )
 
             llm_ms = round((time.perf_counter() - llm_started) * 1000, 1)
@@ -313,6 +397,7 @@ class AgentRuntime:
                     steps=state.step,
                     usage=state.usage,
                     trace_path=state.trace_path,
+                    plan=state.plan,
                 )
 
             self._append_message(
@@ -359,4 +444,5 @@ class AgentRuntime:
             usage=state.usage,
             trace_path=state.trace_path,
             error=state.error,
+            plan=state.plan,
         )

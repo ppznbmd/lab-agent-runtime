@@ -79,3 +79,4 @@ class RunResult:
     usage: Usage
     trace_path: str | None = None
     error: str | None = None
+    plan: Any = None

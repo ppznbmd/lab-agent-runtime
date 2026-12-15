@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from .planner import TaskPlan
 from .types import Message, ToolCall, ToolResult, Usage
 
 
@@ -94,6 +95,7 @@ class ExecutionState:
     error: str | None = None
     trace_path: str | None = None
     workspace: str | None = None
+    plan: TaskPlan | None = None
     created_at: str = field(default_factory=_utcnow)
     updated_at: str = field(default_factory=_utcnow)
 
@@ -167,6 +169,7 @@ class StateStore:
                 error TEXT,
                 trace_path TEXT,
                 workspace TEXT,
+                plan_json TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -204,6 +207,13 @@ class StateStore:
             );
             """
         )
+        # Lightweight forward migration for pre-Phase-4 SQLite files.
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        if "plan_json" not in cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN plan_json TEXT")
         self._conn.commit()
 
     def close(self) -> None:
@@ -213,14 +223,15 @@ class StateStore:
 
     def save_run_state(self, state: ExecutionState) -> None:
         state.updated_at = _utcnow()
+        plan_json = json.dumps(state.plan.to_dict(), ensure_ascii=False) if state.plan else None
         self._conn.execute(
             """
             INSERT INTO runs (
                 run_id, task, status, step, max_steps,
                 provider_name, model_name, system_prompt,
                 prompt_tokens, completion_tokens, total_tokens, cached_tokens,
-                final_output, error, trace_path, workspace, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                final_output, error, trace_path, workspace, plan_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(run_id) DO UPDATE SET
                 status = excluded.status,
                 step = excluded.step,
@@ -235,6 +246,7 @@ class StateStore:
                 error = excluded.error,
                 trace_path = excluded.trace_path,
                 workspace = excluded.workspace,
+                plan_json = excluded.plan_json,
                 updated_at = excluded.updated_at
             """,
             (
@@ -254,6 +266,7 @@ class StateStore:
                 state.error,
                 state.trace_path,
                 state.workspace,
+                plan_json,
                 state.created_at,
                 state.updated_at,
             ),
@@ -344,6 +357,7 @@ class StateStore:
             error=row["error"],
             trace_path=row["trace_path"],
             workspace=row["workspace"],
+            plan=TaskPlan.from_dict(json.loads(row["plan_json"])) if row["plan_json"] else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -404,6 +418,7 @@ class StateStore:
                 error=r["error"],
                 trace_path=r["trace_path"],
                 workspace=r["workspace"],
+                plan=TaskPlan.from_dict(json.loads(r["plan_json"])) if r["plan_json"] else None,
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
             )
