@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .context import ContextManager, register_history_tools
 from .planner import (
     INCREMENTAL_PLANNING_INSTRUCTIONS,
     UPFRONT_PLANNER_PROMPT,
@@ -45,6 +46,7 @@ class AgentRuntime:
         llm_retry: RetryPolicy | None = None,
         tool_retry: RetryPolicy | None = None,
         loop_detector: LoopDetector | None = None,
+        context_manager: ContextManager | None = None,
     ):
         self.provider = provider
         self.tools = tools
@@ -56,6 +58,7 @@ class AgentRuntime:
         self.llm_retry = llm_retry
         self.tool_retry = tool_retry
         self.loop_detector = loop_detector
+        self.context_manager = context_manager
 
         self._active_state: ExecutionState | None = None
         self._active_tracer: TraceWriter | None = None
@@ -63,6 +66,16 @@ class AgentRuntime:
 
         if self.planning_mode == PlanningMode.INCREMENTAL and isinstance(self.tools, ToolRegistry):
             register_plan_tools(self.tools, self._plan_holder)
+        if (
+            self.context_manager is not None
+            and self.state_store is not None
+            and isinstance(self.tools, ToolRegistry)
+        ):
+            register_history_tools(
+                self.tools,
+                self.state_store,
+                lambda: self._active_state.run_id if self._active_state else None,
+            )
 
     def _on_plan_change(self, event_name: str, plan: TaskPlan, meta: dict[str, Any]) -> None:
         if self._active_state is not None:
@@ -430,10 +443,20 @@ class AgentRuntime:
         run_started = time.perf_counter()
 
         for step in range(start_step, state.max_steps + 1):
+            prompt_messages = messages
+            if self.context_manager is not None:
+                prompt_messages, compaction = await self.context_manager.prepare(messages)
+                if compaction is not None and tracer:
+                    tracer.record(
+                        "context_compacted",
+                        step=step,
+                        **compaction.to_dict(),
+                    )
+
             llm_started = time.perf_counter()
             try:
                 response = await self._complete_with_retry(
-                    messages, tool_specs, step=step, tracer=tracer
+                    prompt_messages, tool_specs, step=step, tracer=tracer
                 )
             except Exception as exc:
                 duration_ms = round((time.perf_counter() - llm_started) * 1000, 1)

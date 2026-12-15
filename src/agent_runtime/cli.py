@@ -8,6 +8,7 @@ import json
 import sys
 from pathlib import Path
 
+from .context import ContextBudget, ContextManager
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
 from .planner import PlanningMode
@@ -38,6 +39,12 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--task", required=True, help="Task prompt for the agent.")
     _add_provider_args(run_p)
     run_p.add_argument("--max-steps", type=int, default=15, help="Maximum LLM loop steps.")
+    run_p.add_argument(
+        "--context-budget",
+        type=int,
+        default=None,
+        help="Optional token budget for automatic context pruning and compaction.",
+    )
     run_p.add_argument(
         "--planning",
         choices=[m.value for m in PlanningMode],
@@ -111,6 +118,11 @@ def _print_trace(path: Path) -> None:
             print(f"         [tool_retry_skipped] {ev['name']}: {ev['reason']}")
         elif kind == "loop_detected":
             print(f"[step {step}] loop_detected: {ev['reason']}")
+        elif kind == "context_compacted":
+            print(
+                f"[step {step}] context_compacted: {ev['original_tokens']} -> {ev['resulting_tokens']} tok "
+                f"(pruned={ev['pruned_tool_outputs']}, summarized={ev['summarized_messages']})"
+            )
         elif kind == "llm_error":
             print(f"[step {step}] llm_error: {ev['error']}")
         elif kind == "run_end":
@@ -180,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
                 command_timeout=args.command_timeout,
             )
             register_memory_tools(tools, store, namespace=args.memory_namespace)
+            ctx_mgr = (
+                ContextManager(ContextBudget(max_tokens=args.context_budget))
+                if args.context_budget
+                else None
+            )
             runtime = AgentRuntime(
                 provider,
                 tools,
@@ -190,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
                 llm_retry=RetryPolicy(max_attempts=3),
                 tool_retry=RetryPolicy(max_attempts=2),
                 loop_detector=LoopDetector(max_identical_calls=3),
+                context_manager=ctx_mgr,
             )
             result = asyncio.run(
                 runtime.run(args.task, workspace=str(Path(args.workspace).resolve()))

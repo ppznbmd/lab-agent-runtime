@@ -1,5 +1,13 @@
 """Incremental agent runtime built from scratch."""
 
+from .context import (
+    ContextBudget,
+    ContextCompactionStats,
+    ContextManager,
+    estimate_messages_tokens,
+    estimate_tokens,
+    register_history_tools,
+)
 from .faulty_api import FaultConfig, OrdersFaultyServer, register_orders_api_tools
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
@@ -35,6 +43,9 @@ from .types import Message, ModelResponse, RunResult, ToolCall, ToolResult, Tool
 __all__ = [
     "AgentRuntime",
     "CommandPolicy",
+    "ContextBudget",
+    "ContextCompactionStats",
+    "ContextManager",
     "ExecutionState",
     "FakeProvider",
     "FaultConfig",
@@ -69,7 +80,10 @@ __all__ = [
     "TraceWriter",
     "Usage",
     "create_provider",
+    "estimate_messages_tokens",
+    "estimate_tokens",
     "is_transient_llm_error",
+    "register_history_tools",
     "register_memory_tools",
     "register_orders_api_tools",
     "register_plan_tools",
