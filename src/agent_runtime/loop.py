@@ -66,6 +66,7 @@ class AgentRuntime:
 
         self._active_state: ExecutionState | None = None
         self._active_tracer: TraceWriter | None = None
+        self._next_msg_seq: int = 0
         self._plan_holder = PlanHolder(on_change=self._on_plan_change)
 
         if self.planning_mode == PlanningMode.INCREMENTAL and isinstance(self.tools, ToolRegistry):
@@ -193,6 +194,7 @@ class AgentRuntime:
             self.state_store.save_run_state(state)
             for idx, msg in enumerate(messages):
                 self.state_store.append_message(run_id, idx, msg)
+        self._next_msg_seq = len(messages)
 
         return await self._execute_loop(
             state=state,
@@ -241,6 +243,7 @@ class AgentRuntime:
         )
         self._active_state = state
         self._active_tracer = tracer
+        self._next_msg_seq = len(messages)
         self._plan_holder.plan = state.plan
         if self.loop_detector is not None:
             self.loop_detector.reset()
@@ -274,7 +277,8 @@ class AgentRuntime:
         )
 
     def _append_message(self, run_id: str, messages: list[Message], msg: Message) -> None:
-        seq = len(messages)
+        seq = self._next_msg_seq
+        self._next_msg_seq += 1
         messages.append(msg)
         if self.state_store is not None:
             self.state_store.append_message(run_id, seq, msg)
@@ -457,20 +461,24 @@ class AgentRuntime:
         budget_warn_step = max(2, int(state.max_steps * 0.75)) if state.max_steps >= 6 else None
 
         for step in range(start_step, state.max_steps + 1):
-            prompt_messages = messages
             if self.context_manager is not None:
-                prompt_messages, compaction = await self.context_manager.prepare(messages)
-                if compaction is not None and tracer:
-                    tracer.record(
-                        "context_compacted",
-                        step=step,
-                        **compaction.to_dict(),
-                    )
+                compacted_messages, compaction = await self.context_manager.prepare(messages)
+                if compaction is not None:
+                    # Adopt the compacted view as the active in-memory window (hysteresis)
+                    # so subsequent steps keep a stable prompt prefix for prompt caching,
+                    # while full raw history remains durable in StateStore.
+                    messages = compacted_messages
+                    if tracer:
+                        tracer.record(
+                            "context_compacted",
+                            step=step,
+                            **compaction.to_dict(),
+                        )
 
             llm_started = time.perf_counter()
             try:
                 response = await self._complete_with_retry(
-                    prompt_messages, tool_specs, step=step, tracer=tracer
+                    messages, tool_specs, step=step, tracer=tracer
                 )
             except Exception as exc:
                 duration_ms = round((time.perf_counter() - llm_started) * 1000, 1)
