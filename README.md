@@ -12,6 +12,7 @@ An incremental agent runtime built from scratch. The goal is to build the simple
 6. **Context management** — token budgets, old tool-output pruning, safe summarization, and selective SQLite history retrieval *(done)*
 7. **Evaluation harness and observability** — verifiable task suite, repeated trials with variance reporting, trace analyzer, and cost estimation *(done)*
 8. **Multi-agent coordination and chaos testing** — specialized roles, message bus, shared vs. isolated memory, parallel delegation, failure propagation, concurrent SQLite/API stress, and crash-restart recovery *(done)*
+9. **Docker sandbox and Terminal-Bench style suite** — ephemeral isolated containers (`DockerSandboxTools`), hidden post-run grading (`tasks/`), oracle verification (`solve.sh`), and `pass^k` reliability scoring *(done)*
 
 ## Quick start
 

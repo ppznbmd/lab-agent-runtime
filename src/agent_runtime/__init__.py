@@ -8,6 +8,12 @@ from .context import (
     estimate_tokens,
     register_history_tools,
 )
+from .docker_sandbox import (
+    DockerSandbox,
+    DockerSandboxConfig,
+    DockerSandboxTools,
+    build_docker_image,
+)
 from .evals import EvalReport, EvalRunner, EvalTask, TrialOutcome, builtin_eval_tasks
 from .faulty_api import FaultConfig, OrdersFaultyServer, register_orders_api_tools
 from .loop import AgentRuntime
@@ -47,6 +53,15 @@ from .state import (
     StateStore,
     ToolExecutionRecord,
 )
+from .tbench import (
+    OracleCheckResult,
+    TBenchTask,
+    TerminalBenchRunner,
+    discover_tbench_tasks,
+    load_tbench_task,
+    pass_pow_k,
+    verify_oracle,
+)
 from .tool_layer import (
     ToolDefinition,
     ToolErrorCode,
@@ -69,6 +84,9 @@ __all__ = [
     "ContextManager",
     "DEFAULT_PRICING",
     "DelegationResult",
+    "DockerSandbox",
+    "DockerSandboxConfig",
+    "DockerSandboxTools",
     "EvalReport",
     "EvalRunner",
     "EvalTask",
@@ -85,6 +103,7 @@ __all__ = [
     "ModelResponse",
     "MultiAgentCoordinator",
     "OpenAICompatibleProvider",
+    "OracleCheckResult",
     "OrdersFaultyServer",
     "PipelineResult",
     "PlanHolder",
@@ -97,7 +116,9 @@ __all__ = [
     "SandboxPathError",
     "SandboxTools",
     "StateStore",
+    "TBenchTask",
     "TaskPlan",
+    "TerminalBenchRunner",
     "ToolCall",
     "ToolDefinition",
     "ToolErrorCode",
@@ -113,16 +134,21 @@ __all__ = [
     "TrialOutcome",
     "Usage",
     "analyze_trace",
+    "build_docker_image",
     "builtin_eval_tasks",
     "create_provider",
+    "discover_tbench_tasks",
     "estimate_cost_usd",
     "estimate_messages_tokens",
     "estimate_tokens",
     "format_trace_report",
     "is_transient_llm_error",
+    "load_tbench_task",
+    "pass_pow_k",
     "register_delegation_tool",
     "register_history_tools",
     "register_memory_tools",
     "register_orders_api_tools",
     "register_plan_tools",
+    "verify_oracle",
 ]

@@ -1,0 +1,6 @@
+name = "git-history-recovery"
+difficulty = "medium"
+max_steps = 15
+command_timeout = 30.0
+network_mode = "none"
+workdir = "/workspace"

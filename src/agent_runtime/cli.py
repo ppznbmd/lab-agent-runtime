@@ -17,6 +17,7 @@ from .planner import PlanningMode
 from .provider import PROVIDER_PRESETS, create_provider
 from .resilience import LoopDetector, RetryPolicy
 from .state import StateStore
+from .tbench import TerminalBenchRunner, discover_tbench_tasks, verify_oracle
 from .tool_layer import ToolPolicy
 from .tools import SandboxTools
 
@@ -90,6 +91,25 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--tasks", nargs="*", default=None, help="Subset of task names to run.")
     eval_p.add_argument("--trace-dir", default="runs/evals", help="Directory for eval traces.")
     eval_p.add_argument("--json-out", default=None, help="Optional path to save eval report JSON.")
+
+    tb_p = sub.add_parser("tbench", help="Run Terminal-Bench style tasks inside isolated Docker containers.")
+    _add_provider_args(tb_p)
+    tb_p.add_argument("--tasks-dir", default="tasks", help="Directory containing Terminal-Bench tasks.")
+    tb_p.add_argument("--tasks", nargs="*", default=None, help="Subset of task names to run.")
+    tb_p.add_argument("--trials", type=int, default=1, help="Number of trials per task.")
+    tb_p.add_argument(
+        "--planning",
+        choices=[m.value for m in PlanningMode],
+        default=PlanningMode.NONE.value,
+        help="Planning mode for tbench runs.",
+    )
+    tb_p.add_argument(
+        "--verify-oracles",
+        action="store_true",
+        help="Validate tasks by checking initial failure and running solution/solve.sh (no LLM calls).",
+    )
+    tb_p.add_argument("--trace-dir", default="runs/tbench", help="Directory for tbench traces.")
+    tb_p.add_argument("--json-out", default=None, help="Optional path to save tbench report JSON.")
 
     return parser
 
@@ -195,6 +215,60 @@ def main(argv: list[str] | None = None) -> int:
         runner = EvalRunner(
             trace_dir=args.trace_dir,
             max_steps=args.max_steps,
+            planning_mode=PlanningMode(args.planning),
+        )
+        report = asyncio.run(
+            runner.run(
+                tasks,
+                provider_factory=lambda _t, _i: create_provider(
+                    args.provider,
+                    model=args.model,
+                    base_url=args.base_url,
+                    api_key_env=args.api_key_env,
+                ),
+                trials=args.trials,
+            )
+        )
+        print(report.format_table())
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+        return 0 if report.completion_rate == 1.0 else 1
+
+    if args.command == "tbench":
+        all_tasks = discover_tbench_tasks(args.tasks_dir)
+        if not all_tasks:
+            print(f"No Terminal-Bench tasks found in {args.tasks_dir}", file=sys.stderr)
+            return 2
+        if args.tasks:
+            wanted = set(args.tasks)
+            tasks = [t for t in all_tasks if t.name in wanted]
+            if not tasks:
+                available = ", ".join(t.name for t in all_tasks)
+                print(f"No matching tasks. Available: {available}", file=sys.stderr)
+                return 2
+        else:
+            tasks = all_tasks
+
+        if args.verify_oracles:
+            all_ok = True
+            for task in tasks:
+                check = asyncio.run(verify_oracle(task))
+                status = "OK" if check.ok else "FAIL"
+                print(
+                    f"[{status}] {check.task_name} | "
+                    f"initial_failed={check.initial_failed_as_expected} | "
+                    f"oracle_passed={check.oracle_passed}"
+                )
+                if not check.ok:
+                    all_ok = False
+                    print(f"  initial: {check.initial_output[:200]}")
+                    print(f"  oracle:  {check.oracle_output[:200]}")
+            return 0 if all_ok else 1
+
+        runner = TerminalBenchRunner(
+            trace_dir=args.trace_dir,
             planning_mode=PlanningMode(args.planning),
         )
         report = asyncio.run(

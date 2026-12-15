@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -116,11 +117,27 @@ class EvalReport:
     def total_cost_usd(self) -> float:
         return round(sum(o.estimated_cost_usd for o in self.outcomes), 6)
 
+    def pass_pow_k(self, k: int) -> float | None:
+        """Mean unbiased pass^k across all tasks (requires trials_per_task >= k)."""
+        if self.trials_per_task < k or not self.outcomes:
+            return None
+        by_task: dict[str, list[TrialOutcome]] = {}
+        for o in self.outcomes:
+            by_task.setdefault(o.task_name, []).append(o)
+        scores = []
+        for group in by_task.values():
+            n = len(group)
+            c = sum(1 for o in group if o.passed)
+            scores.append((math.comb(c, k) / math.comb(n, k)) if c >= k else 0.0)
+        return sum(scores) / len(scores)
+
     def format_table(self) -> str:
         note = " (n=1 per task; run with --trials >= 3 to measure spread)" if self.trials_per_task == 1 else f" (n={self.trials_per_task} per task)"
+        p_k = self.pass_pow_k(self.trials_per_task) if self.trials_per_task >= 2 else None
+        p_k_str = f" | pass^{self.trials_per_task}: {p_k * 100:.1f}%" if p_k is not None else ""
         lines = [
             f"Eval Report: {self.provider_name} / {self.model_name}{note}",
-            f"Pass rate: {self.completion_rate * 100:.1f}% ({sum(1 for o in self.outcomes if o.passed)}/{len(self.outcomes)}) | "
+            f"Pass rate: {self.completion_rate * 100:.1f}% ({sum(1 for o in self.outcomes if o.passed)}/{len(self.outcomes)}){p_k_str} | "
             f"Tool accuracy: {self.avg_tool_accuracy * 100:.1f}% | "
             f"Total tokens: {self.total_tokens} | Est. cost: ${self.total_cost_usd:.6f}",
         ]
