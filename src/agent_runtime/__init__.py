@@ -8,9 +8,18 @@ from .context import (
     estimate_tokens,
     register_history_tools,
 )
+from .evals import EvalReport, EvalRunner, EvalTask, TrialOutcome, builtin_eval_tasks
 from .faulty_api import FaultConfig, OrdersFaultyServer, register_orders_api_tools
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
+from .observability import (
+    DEFAULT_PRICING,
+    ModelPricing,
+    TraceSummary,
+    analyze_trace,
+    estimate_cost_usd,
+    format_trace_report,
+)
 from .planner import (
     PlanHolder,
     PlanningMode,
@@ -46,6 +55,10 @@ __all__ = [
     "ContextBudget",
     "ContextCompactionStats",
     "ContextManager",
+    "DEFAULT_PRICING",
+    "EvalReport",
+    "EvalRunner",
+    "EvalTask",
     "ExecutionState",
     "FakeProvider",
     "FaultConfig",
@@ -53,6 +66,7 @@ __all__ = [
     "LoopDetector",
     "MemoryItem",
     "Message",
+    "ModelPricing",
     "ModelResponse",
     "OpenAICompatibleProvider",
     "OrdersFaultyServer",
@@ -77,11 +91,17 @@ __all__ = [
     "ToolRegistry",
     "ToolResult",
     "ToolSpec",
+    "TraceSummary",
     "TraceWriter",
+    "TrialOutcome",
     "Usage",
+    "analyze_trace",
+    "builtin_eval_tasks",
     "create_provider",
+    "estimate_cost_usd",
     "estimate_messages_tokens",
     "estimate_tokens",
+    "format_trace_report",
     "is_transient_llm_error",
     "register_history_tools",
     "register_memory_tools",

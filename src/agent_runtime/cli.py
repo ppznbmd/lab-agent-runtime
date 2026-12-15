@@ -9,8 +9,10 @@ import sys
 from pathlib import Path
 
 from .context import ContextBudget, ContextManager
+from .evals import EvalRunner, builtin_eval_tasks
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
+from .observability import analyze_trace, format_trace_report
 from .planner import PlanningMode
 from .provider import PROVIDER_PRESETS, create_provider
 from .resilience import LoopDetector, RetryPolicy
@@ -73,6 +75,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     trace_p = sub.add_parser("trace", help="Print a compact summary of a JSONL trace file.")
     trace_p.add_argument("path", help="Path to the .jsonl trace file.")
+    trace_p.add_argument("--metrics", action="store_true", help="Print aggregated latency, accuracy, and cost metrics.")
+
+    eval_p = sub.add_parser("eval", help="Run the built-in verifiable evaluation suite.")
+    _add_provider_args(eval_p)
+    eval_p.add_argument("--trials", type=int, default=1, help="Number of trials per task.")
+    eval_p.add_argument("--max-steps", type=int, default=12, help="Maximum steps per task.")
+    eval_p.add_argument(
+        "--planning",
+        choices=[m.value for m in PlanningMode],
+        default=PlanningMode.NONE.value,
+        help="Planning mode for eval runs.",
+    )
+    eval_p.add_argument("--tasks", nargs="*", default=None, help="Subset of task names to run.")
+    eval_p.add_argument("--trace-dir", default="runs/evals", help="Directory for eval traces.")
+    eval_p.add_argument("--json-out", default=None, help="Optional path to save eval report JSON.")
 
     return parser
 
@@ -156,8 +173,48 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
     if args.command == "trace":
-        _print_trace(Path(args.path))
+        trace_path = Path(args.path)
+        _print_trace(trace_path)
+        if args.metrics:
+            print("\n--- Metrics ---")
+            print(format_trace_report(analyze_trace(trace_path)))
         return 0
+
+    if args.command == "eval":
+        all_tasks = builtin_eval_tasks()
+        if args.tasks:
+            wanted = set(args.tasks)
+            tasks = [t for t in all_tasks if t.name in wanted]
+            if not tasks:
+                available = ", ".join(t.name for t in all_tasks)
+                print(f"No matching tasks. Available: {available}", file=sys.stderr)
+                return 2
+        else:
+            tasks = all_tasks
+
+        runner = EvalRunner(
+            trace_dir=args.trace_dir,
+            max_steps=args.max_steps,
+            planning_mode=PlanningMode(args.planning),
+        )
+        report = asyncio.run(
+            runner.run(
+                tasks,
+                provider_factory=lambda _t, _i: create_provider(
+                    args.provider,
+                    model=args.model,
+                    base_url=args.base_url,
+                    api_key_env=args.api_key_env,
+                ),
+                trials=args.trials,
+            )
+        )
+        print(report.format_table())
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+        return 0 if report.completion_rate == 1.0 else 1
 
     if args.command == "runs":
         store = StateStore(args.state_db)
