@@ -1,0 +1,37 @@
+# lab-agent-runtime
+
+An incremental agent runtime built from scratch. The goal is to build the simplest working version first, intentionally break it under realistic conditions, and let each failure drive the next architectural layer.
+
+## Phases
+
+1. **Basic loop + pluggable provider + JSONL trace + filesystem sandbox** *(current)*
+2. **Tool execution layer** — strict schema validation, timeouts, path/command guardrails, recoverable vs. fatal errors
+3. **State, checkpoints, and crash recovery** — SQLite persistence and mid-run `resume`
+4. **Planning and task decomposition** — explicit plan state, upfront vs. incremental replanning
+5. **Retries, loop detection, and idempotency** — local HTTP+SQLite API with fault injection
+6. **Context management** — token budgets, truncation, summarization, and information-loss checks
+7. **Evaluation harness and observability** — verifiable task suite, repeated runs, cross-provider comparison
+8. **Multi-agent coordination and chaos testing** — delegation, shared vs. isolated memory, concurrency, restarts
+
+## Quick start
+
+```bash
+uv sync
+uv run pytest
+```
+
+Run a task against a sandbox workspace using DeepSeek (reads `DEEPSEEK_API_KEY` from the environment, `.env`, or `~/projects/.env`):
+
+```bash
+uv run agent-runtime run \
+  --workspace /path/to/sandbox \
+  --provider deepseek \
+  --task "Find the bug in math_utils.py and make pytest pass."
+```
+
+Switch providers without touching runtime code:
+
+```bash
+uv run agent-runtime run --workspace ./sandbox --provider openai --model gpt-4o-mini --task "..."
+uv run agent-runtime run --workspace ./sandbox --provider ollama --model qwen2.5:7b --task "..."
+```
