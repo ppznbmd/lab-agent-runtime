@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .context import ContextManager, register_history_tools
 from .planner import (
@@ -49,6 +49,7 @@ class AgentRuntime:
         tool_retry: RetryPolicy | None = None,
         loop_detector: LoopDetector | None = None,
         context_manager: ContextManager | None = None,
+        on_trace_event: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.provider = provider
         self.tools = tools
@@ -61,6 +62,7 @@ class AgentRuntime:
         self.tool_retry = tool_retry
         self.loop_detector = loop_detector
         self.context_manager = context_manager
+        self.on_trace_event = on_trace_event
 
         self._active_state: ExecutionState | None = None
         self._active_tracer: TraceWriter | None = None
@@ -139,7 +141,11 @@ class AgentRuntime:
     ) -> RunResult:
         run_id = run_id or f"run-{uuid.uuid4().hex[:10]}"
         trace_path = (self.trace_dir / f"{run_id}.jsonl") if self.trace_dir else None
-        tracer = TraceWriter(trace_path, run_id) if trace_path else None
+        tracer = (
+            TraceWriter(trace_path, run_id, on_event=self.on_trace_event)
+            if trace_path
+            else None
+        )
         system_prompt = self._effective_system_prompt()
 
         state = ExecutionState(
@@ -228,7 +234,11 @@ class AgentRuntime:
         state.model_name = self.provider.model
         self.state_store.save_run_state(state)
 
-        tracer = TraceWriter(state.trace_path, run_id) if state.trace_path else None
+        tracer = (
+            TraceWriter(state.trace_path, run_id, on_event=self.on_trace_event)
+            if state.trace_path
+            else None
+        )
         self._active_state = state
         self._active_tracer = tracer
         self._plan_holder.plan = state.plan

@@ -14,7 +14,7 @@ import tomllib
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from .context import ContextManager
 from .docker_sandbox import DockerSandbox, DockerSandboxConfig, DockerSandboxTools, build_docker_image
@@ -267,6 +267,7 @@ class TerminalBenchRunner:
         loop_detector_limit: int | None = 4,
         loop_warn_at: int | None = 2,
         context_manager: ContextManager | None = None,
+        on_trace_event: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.trace_dir = Path(trace_dir)
         self.planning_mode = planning_mode
@@ -276,6 +277,7 @@ class TerminalBenchRunner:
         self.loop_detector_limit = loop_detector_limit
         self.loop_warn_at = loop_warn_at
         self.context_manager = context_manager
+        self.on_trace_event = on_trace_event
 
     async def run(
         self,
@@ -332,6 +334,7 @@ class TerminalBenchRunner:
                             tool_retry=self.tool_retry,
                             loop_detector=loop_detector,
                             context_manager=self.context_manager,
+                            on_trace_event=self.on_trace_event,
                         )
                         run_id = f"tbench-{task.name}-t{trial_idx}-{uuid.uuid4().hex[:6]}"
                         result = await runtime.run(

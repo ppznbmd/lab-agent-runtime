@@ -56,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--command-timeout", type=float, default=30.0, help="Timeout in seconds for shell commands.")
     run_p.add_argument("--read-only", action="store_true", help="Restrict tools to read-only permissions.")
+    run_p.add_argument("--live", action="store_true", help="Stream step-by-step progress to stdout while running.")
     run_p.add_argument("--trace-dir", default="runs", help="Directory to store JSONL traces.")
     run_p.add_argument("--state-db", default="runs/state.db", help="SQLite database for checkpoints and memory.")
     run_p.add_argument("--memory-namespace", default="default", help="Namespace for persistent memory tools.")
@@ -111,68 +112,82 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Validate tasks by checking initial failure and running solution/solve.sh (no LLM calls).",
     )
     tb_p.add_argument("--trace-dir", default="runs/tbench", help="Directory for tbench traces.")
+    tb_p.add_argument("--live", action="store_true", help="Stream step-by-step progress to stdout while running.")
     tb_p.add_argument("--json-out", default=None, help="Optional path to save tbench report JSON.")
 
     return parser
 
 
+def _print_trace_event(ev: dict, *, compact_args: bool = False) -> None:
+    kind = ev["event"]
+    step = ev.get("step", "-")
+    if kind == "run_start":
+        print(f"[start]  run={ev['run_id']} provider={ev['provider']} model={ev['model']}", flush=True)
+        task_preview = ev["task"].splitlines()[0][:100] if compact_args else ev["task"]
+        print(f"         task={task_preview}", flush=True)
+    elif kind == "run_resume":
+        print(
+            f"[resume] from_step={ev['from_step']} max_steps={ev['max_steps']} "
+            f"provider={ev['provider']} model={ev['model']}",
+            flush=True,
+        )
+    elif kind == "llm_call":
+        u = ev["usage"]
+        calls = ", ".join(tc["name"] for tc in ev["tool_calls"]) or "(final reply)"
+        print(
+            f"[step {step}] llm {ev['duration_ms']}ms | "
+            f"tokens={u['total_tokens']} (cached={u['cached_tokens']}) | {calls}",
+            flush=True,
+        )
+    elif kind == "tool_call":
+        err_code = ev.get("error_code")
+        status = f"ERR:{err_code}" if ev["is_error"] else "ok"
+        args_str = str(ev["arguments"])
+        if compact_args and len(args_str) > 120:
+            args_str = args_str[:117] + "..."
+        print(
+            f"         tool {ev['name']}({args_str}) -> {status} "
+            f"({ev['duration_ms']}ms, {ev['output_chars']} chars)",
+            flush=True,
+        )
+    elif kind == "tool_reused":
+        print(f"         tool {ev['name']} (call_id={ev['call_id']}) -> REUSED from checkpoint", flush=True)
+    elif kind in ("plan_created", "plan_updated", "plan_revised"):
+        extra = f" reason={ev['reason']!r}" if "reason" in ev else ""
+        print(f"         [{kind}] rev={ev.get('revision', 1)}{extra}", flush=True)
+    elif kind in ("llm_retry", "tool_retry"):
+        print(
+            f"         [{kind}] attempt={ev['attempt']}/{ev['max_attempts']} "
+            f"delay={ev['delay_s']}s",
+            flush=True,
+        )
+    elif kind == "tool_retry_skipped":
+        print(f"         [tool_retry_skipped] {ev['name']}: {ev['reason']}", flush=True)
+    elif kind == "loop_warning":
+        print(f"[step {step}] loop_warning: {ev['reason']}", flush=True)
+    elif kind == "loop_detected":
+        print(f"[step {step}] loop_detected: {ev['reason']}", flush=True)
+    elif kind == "context_compacted":
+        print(
+            f"[step {step}] context_compacted: {ev['original_tokens']} -> {ev['resulting_tokens']} tok "
+            f"(pruned={ev['pruned_tool_outputs']}, summarized={ev['summarized_messages']})",
+            flush=True,
+        )
+    elif kind == "llm_error":
+        print(f"[step {step}] llm_error: {ev['error']}", flush=True)
+    elif kind == "run_end":
+        u = ev["usage"]
+        print(
+            f"[end]    status={ev['status']} steps={ev['steps']} "
+            f"duration={ev['duration_ms']}ms total_tokens={u['total_tokens']} "
+            f"(cached={u['cached_tokens']})",
+            flush=True,
+        )
+
+
 def _print_trace(path: Path) -> None:
     for line in path.read_text(encoding="utf-8").splitlines():
-        ev = json.loads(line)
-        kind = ev["event"]
-        step = ev.get("step", "-")
-        if kind == "run_start":
-            print(f"[start]  run={ev['run_id']} provider={ev['provider']} model={ev['model']}")
-            print(f"         task={ev['task']}")
-        elif kind == "run_resume":
-            print(
-                f"[resume] from_step={ev['from_step']} max_steps={ev['max_steps']} "
-                f"provider={ev['provider']} model={ev['model']}"
-            )
-        elif kind == "llm_call":
-            u = ev["usage"]
-            calls = ", ".join(tc["name"] for tc in ev["tool_calls"]) or "(final reply)"
-            print(
-                f"[step {step}] llm {ev['duration_ms']}ms | "
-                f"tokens={u['total_tokens']} (cached={u['cached_tokens']}) | {calls}"
-            )
-        elif kind == "tool_call":
-            err_code = ev.get("error_code")
-            status = f"ERR:{err_code}" if ev["is_error"] else "ok"
-            print(
-                f"         tool {ev['name']}({ev['arguments']}) -> {status} "
-                f"({ev['duration_ms']}ms, {ev['output_chars']} chars)"
-            )
-        elif kind == "tool_reused":
-            print(f"         tool {ev['name']} (call_id={ev['call_id']}) -> REUSED from checkpoint")
-        elif kind in ("plan_created", "plan_updated", "plan_revised"):
-            extra = f" reason={ev['reason']!r}" if "reason" in ev else ""
-            print(f"         [{kind}] rev={ev.get('revision', 1)}{extra}")
-        elif kind in ("llm_retry", "tool_retry"):
-            print(
-                f"         [{kind}] attempt={ev['attempt']}/{ev['max_attempts']} "
-                f"delay={ev['delay_s']}s"
-            )
-        elif kind == "tool_retry_skipped":
-            print(f"         [tool_retry_skipped] {ev['name']}: {ev['reason']}")
-        elif kind == "loop_warning":
-            print(f"[step {step}] loop_warning: {ev['reason']}")
-        elif kind == "loop_detected":
-            print(f"[step {step}] loop_detected: {ev['reason']}")
-        elif kind == "context_compacted":
-            print(
-                f"[step {step}] context_compacted: {ev['original_tokens']} -> {ev['resulting_tokens']} tok "
-                f"(pruned={ev['pruned_tool_outputs']}, summarized={ev['summarized_messages']})"
-            )
-        elif kind == "llm_error":
-            print(f"[step {step}] llm_error: {ev['error']}")
-        elif kind == "run_end":
-            u = ev["usage"]
-            print(
-                f"[end]    status={ev['status']} steps={ev['steps']} "
-                f"duration={ev['duration_ms']}ms total_tokens={u['total_tokens']} "
-                f"(cached={u['cached_tokens']})"
-            )
+        _print_trace_event(json.loads(line))
 
 
 def _print_result(result) -> None:
@@ -276,11 +291,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.context_budget
             else None
         )
+        live_cb = (lambda ev: _print_trace_event(ev, compact_args=True)) if args.live else None
         runner = TerminalBenchRunner(
             trace_dir=args.trace_dir,
             planning_mode=PlanningMode(args.planning),
             max_steps_override=args.max_steps,
             context_manager=ctx_mgr,
+            on_trace_event=live_cb,
         )
         report = asyncio.run(
             runner.run(
@@ -339,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.context_budget
                 else None
             )
+            live_cb = (lambda ev: _print_trace_event(ev, compact_args=True)) if args.live else None
             runtime = AgentRuntime(
                 provider,
                 tools,
@@ -348,8 +366,9 @@ def main(argv: list[str] | None = None) -> int:
                 planning_mode=PlanningMode(args.planning),
                 llm_retry=RetryPolicy(max_attempts=3),
                 tool_retry=RetryPolicy(max_attempts=2),
-                loop_detector=LoopDetector(max_identical_calls=3),
+                loop_detector=LoopDetector(max_identical_calls=4, warn_at=2),
                 context_manager=ctx_mgr,
+                on_trace_event=live_cb,
             )
             result = asyncio.run(
                 runtime.run(args.task, workspace=str(Path(args.workspace).resolve()))
