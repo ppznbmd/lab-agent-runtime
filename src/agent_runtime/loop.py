@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from pathlib import Path
@@ -17,10 +18,11 @@ from .planner import (
     register_plan_tools,
 )
 from .provider import LLMProvider
+from .resilience import LoopDetector, RetryPolicy, is_transient_llm_error
 from .state import ExecutionState, StateStore, ToolExecutionRecord
 from .tool_layer import ToolExecutor, ToolRegistry
 from .trace import TraceWriter
-from .types import Message, RunResult, ToolCall, ToolResult, Usage
+from .types import Message, ModelResponse, RunResult, ToolCall, ToolResult, ToolSpec, Usage
 
 DEFAULT_SYSTEM_PROMPT = """You are an autonomous task execution agent operating inside a workspace.
 Use the available tools to inspect the workspace, perform the requested changes, and verify the outcome.
@@ -40,6 +42,9 @@ class AgentRuntime:
         trace_dir: Path | str | None = "runs",
         state_store: StateStore | None = None,
         planning_mode: PlanningMode = PlanningMode.NONE,
+        llm_retry: RetryPolicy | None = None,
+        tool_retry: RetryPolicy | None = None,
+        loop_detector: LoopDetector | None = None,
     ):
         self.provider = provider
         self.tools = tools
@@ -48,6 +53,9 @@ class AgentRuntime:
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
         self.state_store = state_store
         self.planning_mode = planning_mode
+        self.llm_retry = llm_retry
+        self.tool_retry = tool_retry
+        self.loop_detector = loop_detector
 
         self._active_state: ExecutionState | None = None
         self._active_tracer: TraceWriter | None = None
@@ -135,6 +143,8 @@ class AgentRuntime:
         self._active_state = state
         self._active_tracer = tracer
         self._plan_holder.plan = None
+        if self.loop_detector is not None:
+            self.loop_detector.reset()
 
         tool_specs = self.tools.specs()
         if tracer:
@@ -207,6 +217,8 @@ class AgentRuntime:
         self._active_state = state
         self._active_tracer = tracer
         self._plan_holder.plan = state.plan
+        if self.loop_detector is not None:
+            self.loop_detector.reset()
 
         if tracer:
             tracer.record(
@@ -242,6 +254,107 @@ class AgentRuntime:
         if self.state_store is not None:
             self.state_store.append_message(run_id, seq, msg)
 
+    def _tool_is_idempotent(self, name: str) -> bool:
+        if isinstance(self.tools, ToolRegistry):
+            return self.tools.is_idempotent(name)
+        return False
+
+    async def _complete_with_retry(
+        self,
+        messages: list[Message],
+        tool_specs: list[ToolSpec],
+        *,
+        step: int,
+        tracer: TraceWriter | None,
+    ) -> ModelResponse:
+        policy = self.llm_retry or RetryPolicy(max_attempts=1)
+        last_exc: Exception | None = None
+        for attempt in range(1, policy.max_attempts + 1):
+            try:
+                return await self.provider.complete(messages, tool_specs)
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= policy.max_attempts or not is_transient_llm_error(exc):
+                    raise
+                delay = policy.delay_for(attempt)
+                if tracer:
+                    tracer.record(
+                        "llm_retry",
+                        step=step,
+                        attempt=attempt,
+                        max_attempts=policy.max_attempts,
+                        delay_s=delay,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
+    async def _execute_single_tool_with_retry(
+        self,
+        tc: ToolCall,
+        *,
+        step: int,
+        tracer: TraceWriter | None,
+    ) -> tuple[ToolResult, float]:
+        policy = self.tool_retry or RetryPolicy(max_attempts=1)
+        started = time.perf_counter()
+
+        for attempt in range(1, policy.max_attempts + 1):
+            result = await self.tools.execute(tc)
+            if not result.is_error:
+                return result, round((time.perf_counter() - started) * 1000, 1)
+
+            retryable_code = (
+                result.error_code is not None
+                and result.error_code in policy.retryable_error_codes
+            )
+            if not retryable_code or attempt >= policy.max_attempts:
+                return result, round((time.perf_counter() - started) * 1000, 1)
+
+            if not self._tool_is_idempotent(tc.name):
+                if tracer:
+                    tracer.record(
+                        "tool_retry_skipped",
+                        step=step,
+                        call_id=tc.id,
+                        name=tc.name,
+                        error_code=result.error_code,
+                        reason="tool is not marked idempotent; refusing blind retry",
+                    )
+                return (
+                    ToolResult(
+                        call_id=result.call_id,
+                        name=result.name,
+                        output=(
+                            f"{result.output}\n"
+                            "[runtime notice: automatic retry skipped because this tool is "
+                            "not idempotent; verify external state before retrying]"
+                        ),
+                        is_error=True,
+                        error_code=result.error_code,
+                    ),
+                    round((time.perf_counter() - started) * 1000, 1),
+                )
+
+            delay = policy.delay_for(attempt)
+            if tracer:
+                tracer.record(
+                    "tool_retry",
+                    step=step,
+                    call_id=tc.id,
+                    name=tc.name,
+                    attempt=attempt,
+                    max_attempts=policy.max_attempts,
+                    delay_s=delay,
+                    error_code=result.error_code,
+                )
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+        raise RuntimeError("Unreachable retry loop exit")
+
     async def _execute_tool_calls(
         self,
         *,
@@ -269,9 +382,9 @@ class AgentRuntime:
                     )
                 continue
 
-            tool_started = time.perf_counter()
-            result = await self.tools.execute(tc)
-            tool_ms = round((time.perf_counter() - tool_started) * 1000, 1)
+            result, tool_ms = await self._execute_single_tool_with_retry(
+                tc, step=step, tracer=tracer
+            )
             results.append(result)
 
             if self.state_store is not None:
@@ -319,7 +432,9 @@ class AgentRuntime:
         for step in range(start_step, state.max_steps + 1):
             llm_started = time.perf_counter()
             try:
-                response = await self.provider.complete(messages, tool_specs)
+                response = await self._complete_with_retry(
+                    messages, tool_specs, step=step, tracer=tracer
+                )
             except Exception as exc:
                 duration_ms = round((time.perf_counter() - llm_started) * 1000, 1)
                 err_text = f"{type(exc).__name__}: {exc}"
@@ -399,6 +514,40 @@ class AgentRuntime:
                     trace_path=state.trace_path,
                     plan=state.plan,
                 )
+
+            if self.loop_detector is not None:
+                for tc in response.tool_calls:
+                    loop_reason = self.loop_detector.record_and_check(tc)
+                    if loop_reason is not None:
+                        state.status = "loop_detected"
+                        state.error = loop_reason
+                        if self.state_store is not None:
+                            self.state_store.save_run_state(state)
+                        if tracer:
+                            tracer.record(
+                                "loop_detected",
+                                step=step,
+                                tool=tc.name,
+                                arguments=tc.arguments,
+                                reason=loop_reason,
+                            )
+                            tracer.record(
+                                "run_end",
+                                status="loop_detected",
+                                steps=state.step,
+                                duration_ms=round((time.perf_counter() - run_started) * 1000, 1),
+                                usage=state.usage.to_dict(),
+                            )
+                        return RunResult(
+                            run_id=state.run_id,
+                            status="loop_detected",
+                            final_output="",
+                            steps=state.step,
+                            usage=state.usage,
+                            trace_path=state.trace_path,
+                            error=loop_reason,
+                            plan=state.plan,
+                        )
 
             self._append_message(
                 state.run_id,

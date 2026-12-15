@@ -12,6 +12,7 @@ from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
 from .planner import PlanningMode
 from .provider import PROVIDER_PRESETS, create_provider
+from .resilience import LoopDetector, RetryPolicy
 from .state import StateStore
 from .tool_layer import ToolPolicy
 from .tools import SandboxTools
@@ -101,6 +102,15 @@ def _print_trace(path: Path) -> None:
         elif kind in ("plan_created", "plan_updated", "plan_revised"):
             extra = f" reason={ev['reason']!r}" if "reason" in ev else ""
             print(f"         [{kind}] rev={ev.get('revision', 1)}{extra}")
+        elif kind in ("llm_retry", "tool_retry"):
+            print(
+                f"         [{kind}] attempt={ev['attempt']}/{ev['max_attempts']} "
+                f"delay={ev['delay_s']}s"
+            )
+        elif kind == "tool_retry_skipped":
+            print(f"         [tool_retry_skipped] {ev['name']}: {ev['reason']}")
+        elif kind == "loop_detected":
+            print(f"[step {step}] loop_detected: {ev['reason']}")
         elif kind == "llm_error":
             print(f"[step {step}] llm_error: {ev['error']}")
         elif kind == "run_end":
@@ -177,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
                 trace_dir=args.trace_dir,
                 state_store=store,
                 planning_mode=PlanningMode(args.planning),
+                llm_retry=RetryPolicy(max_attempts=3),
+                tool_retry=RetryPolicy(max_attempts=2),
+                loop_detector=LoopDetector(max_identical_calls=3),
             )
             result = asyncio.run(
                 runtime.run(args.task, workspace=str(Path(args.workspace).resolve()))

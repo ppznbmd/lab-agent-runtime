@@ -7,8 +7,8 @@ An incremental agent runtime built from scratch. The goal is to build the simple
 1. **Basic loop + pluggable provider + JSONL trace + filesystem sandbox** *(done)*
 2. **Tool execution layer** — strict Pydantic schema validation, timeouts with process-group cleanup, path/command guardrails, permission policies, and structured error codes *(done)*
 3. **State, checkpoints, and crash recovery** — separated SQLite state (conversation, execution state, tool results, cross-run memory) and mid-step `resume` *(done)*
-4. **Planning and task decomposition** — explicit `TaskPlan` state, upfront vs. incremental planning tools, and replanning on failure *(current)*
-5. **Retries, loop detection, and idempotency** — local HTTP+SQLite API with fault injection
+4. **Planning and task decomposition** — explicit `TaskPlan` state, upfront vs. incremental planning tools, and replanning on failure *(done)*
+5. **Retries, loop detection, and idempotency** — exponential backoff retries, repetitive loop detection, idempotency guards, and a local HTTP+SQLite orders API with fault injection *(current)*
 6. **Context management** — token budgets, truncation, summarization, and information-loss checks
 7. **Evaluation harness and observability** — verifiable task suite, repeated runs, cross-provider comparison
 8. **Multi-agent coordination and chaos testing** — delegation, shared vs. isolated memory, concurrency, restarts

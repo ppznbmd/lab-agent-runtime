@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Any, Awaitable, Callable, Protocol
 
 from pydantic import BaseModel, ValidationError
+import httpx
 
 from .types import ToolCall, ToolResult, ToolSpec
 
@@ -38,6 +39,7 @@ class ToolDefinition:
     permission: ToolPermission = ToolPermission.READ
     timeout: float = 30.0
     max_output_chars: int = 20_000
+    idempotent: bool = True
 
     def to_spec(self) -> ToolSpec:
         schema = self.args_schema.model_json_schema()
@@ -121,6 +123,10 @@ class ToolRegistry:
     def get(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
 
+    def is_idempotent(self, name: str) -> bool:
+        tool = self._tools.get(name)
+        return bool(tool.idempotent) if tool is not None else False
+
     def specs(self) -> list[ToolSpec]:
         return [tool.to_spec() for tool in self._tools.values()]
 
@@ -175,7 +181,7 @@ class ToolRegistry:
                 output = await asyncio.wait_for(raw_result, timeout=tool.timeout)
             else:
                 output = raw_result
-        except TimeoutError:
+        except (TimeoutError, httpx.TimeoutException):
             return ToolResult(
                 call_id=call.id,
                 name=call.name,

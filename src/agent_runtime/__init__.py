@@ -1,5 +1,6 @@
 """Incremental agent runtime built from scratch."""
 
+from .faulty_api import FaultConfig, OrdersFaultyServer, register_orders_api_tools
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
 from .planner import (
@@ -11,6 +12,7 @@ from .planner import (
     register_plan_tools,
 )
 from .provider import FakeProvider, LLMProvider, OpenAICompatibleProvider, create_provider
+from .resilience import LoopDetector, RetryPolicy, is_transient_llm_error
 from .state import (
     ExecutionState,
     MemoryItem,
@@ -35,15 +37,19 @@ __all__ = [
     "CommandPolicy",
     "ExecutionState",
     "FakeProvider",
+    "FaultConfig",
     "LLMProvider",
+    "LoopDetector",
     "MemoryItem",
     "Message",
     "ModelResponse",
     "OpenAICompatibleProvider",
+    "OrdersFaultyServer",
     "PlanHolder",
     "PlanStep",
     "PlanStepStatus",
     "PlanningMode",
+    "RetryPolicy",
     "RunCheckpoint",
     "RunResult",
     "SandboxPathError",
@@ -63,6 +69,8 @@ __all__ = [
     "TraceWriter",
     "Usage",
     "create_provider",
+    "is_transient_llm_error",
     "register_memory_tools",
+    "register_orders_api_tools",
     "register_plan_tools",
 ]
