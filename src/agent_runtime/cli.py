@@ -155,6 +155,8 @@ def _print_trace(path: Path) -> None:
             )
         elif kind == "tool_retry_skipped":
             print(f"         [tool_retry_skipped] {ev['name']}: {ev['reason']}")
+        elif kind == "loop_warning":
+            print(f"[step {step}] loop_warning: {ev['reason']}")
         elif kind == "loop_detected":
             print(f"[step {step}] loop_detected: {ev['reason']}")
         elif kind == "context_compacted":

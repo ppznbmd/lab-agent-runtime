@@ -46,6 +46,25 @@ class WriteFileArgs(BaseModel):
     content: str = Field(..., description="Full UTF-8 text content to write.")
 
 
+class EditFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(
+        ...,
+        min_length=1,
+        description="Path to the UTF-8 file to edit inside the workspace.",
+    )
+    target: str = Field(
+        ...,
+        min_length=1,
+        description="Exact substring to replace (must match existing file contents).",
+    )
+    replacement: str = Field(..., description="Replacement text for the matched target.")
+    replace_all: bool = Field(
+        default=False,
+        description="If false (default), fails when target appears more than once to prevent accidental edits.",
+    )
+
+
 class RunCommandArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     command: str = Field(
@@ -173,6 +192,17 @@ class SandboxTools(ToolRegistry):
         )
         self.register(
             ToolDefinition(
+                name="edit_file",
+                description="Replace an exact text block inside an existing file without rewriting the whole file.",
+                args_schema=EditFileArgs,
+                handler=self._edit_file,
+                permission=ToolPermission.WRITE,
+                timeout=self.io_timeout,
+                max_output_chars=self.max_output_chars,
+            )
+        )
+        self.register(
+            ToolDefinition(
                 name="run_command",
                 description="Execute a shell command inside the workspace directory and return stdout, stderr, and exit code.",
                 args_schema=RunCommandArgs,
@@ -208,6 +238,24 @@ class SandboxTools(ToolRegistry):
         target = resolve_sandbox_path(self.workspace, args.path)
         target.write_text(args.content, encoding="utf-8")
         return f"Wrote {len(args.content)} characters to {args.path}"
+
+    def _edit_file(self, args: EditFileArgs) -> str:
+        target = resolve_sandbox_path(self.workspace, args.path)
+        if not target.exists():
+            raise FileNotFoundError(f"File does not exist: {args.path}")
+        original = target.read_text(encoding="utf-8")
+        count = original.count(args.target)
+        if count == 0:
+            raise ValueError(f"Target block not found in {args.path}.")
+        if count > 1 and not args.replace_all:
+            raise ValueError(
+                f"Target block matched {count} times in {args.path}. "
+                "Provide more surrounding context or set replace_all=true."
+            )
+        updated = original.replace(args.target, args.replacement) if args.replace_all else original.replace(args.target, args.replacement, 1)
+        target.write_text(updated, encoding="utf-8")
+        replaced = count if args.replace_all else 1
+        return f"Edited {args.path} ({replaced} replacement(s), {len(updated)} chars total)."
 
     async def _run_command(self, args: RunCommandArgs) -> str:
         denial = self.command_policy.check(args.command)

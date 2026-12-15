@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .tool_layer import ToolDefinition, ToolPermission, ToolPolicy, ToolRegistry
-from .tools import ListDirArgs, ReadFileArgs, RunCommandArgs, WriteFileArgs
+from .tools import EditFileArgs, ListDirArgs, ReadFileArgs, RunCommandArgs, WriteFileArgs
 
 
 @dataclass(frozen=True)
@@ -220,6 +220,17 @@ class DockerSandboxTools(ToolRegistry):
         )
         self.register(
             ToolDefinition(
+                name="edit_file",
+                description="Replace an exact text block inside an existing file without rewriting the whole file.",
+                args_schema=EditFileArgs,
+                handler=self._edit_file,
+                permission=ToolPermission.WRITE,
+                timeout=cfg.io_timeout,
+                max_output_chars=cfg.max_output_chars,
+            )
+        )
+        self.register(
+            ToolDefinition(
                 name="run_command",
                 description="Execute a shell command inside the isolated container workspace.",
                 args_schema=RunCommandArgs,
@@ -258,6 +269,25 @@ class DockerSandboxTools(ToolRegistry):
         if rc != 0:
             raise OSError(err.strip() or f"Failed to write '{args.path}'")
         return f"Wrote {len(args.content)} characters to {args.path}"
+
+    async def _edit_file(self, args: EditFileArgs) -> str:
+        original = await self._read_file(ReadFileArgs(path=args.path))
+        count = original.count(args.target)
+        if count == 0:
+            raise ValueError(f"Target block not found in {args.path}.")
+        if count > 1 and not args.replace_all:
+            raise ValueError(
+                f"Target block matched {count} times in {args.path}. "
+                "Provide more surrounding context or set replace_all=true."
+            )
+        updated = (
+            original.replace(args.target, args.replacement)
+            if args.replace_all
+            else original.replace(args.target, args.replacement, 1)
+        )
+        await self._write_file(WriteFileArgs(path=args.path, content=updated))
+        replaced = count if args.replace_all else 1
+        return f"Edited {args.path} ({replaced} replacement(s), {len(updated)} chars total)."
 
     async def _run_command(self, args: RunCommandArgs) -> str:
         rc, out, err = await self.sandbox.exec_shell(

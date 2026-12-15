@@ -25,9 +25,11 @@ from .tool_layer import ToolExecutor, ToolRegistry
 from .trace import TraceWriter
 from .types import Message, ModelResponse, RunResult, ToolCall, ToolResult, ToolSpec, Usage
 
-DEFAULT_SYSTEM_PROMPT = """You are an autonomous task execution agent operating inside a workspace.
-Use the available tools to inspect the workspace, perform the requested changes, and verify the outcome.
-When the task is complete and verified, reply with a concise summary of what you did."""
+DEFAULT_SYSTEM_PROMPT = """You are an autonomous software engineering agent operating inside an isolated workspace.
+Guidelines:
+- Focus strictly on the workspace files and the specification; do not waste steps searching unrelated system directories for hidden grading tests.
+- Reproduce bugs early with small scripts or tests in `/tmp`, then apply surgical edits with `edit_file` (or `write_file` for new files).
+- Verify all edge cases before finishing, then reply with a concise summary of what you changed and verified."""
 
 
 class AgentRuntime:
@@ -441,6 +443,8 @@ class AgentRuntime:
     ) -> RunResult:
         tool_specs = self.tools.specs()
         run_started = time.perf_counter()
+        budget_warned = False
+        budget_warn_step = max(2, int(state.max_steps * 0.75)) if state.max_steps >= 6 else None
 
         for step in range(start_step, state.max_steps + 1):
             prompt_messages = messages
@@ -538,12 +542,13 @@ class AgentRuntime:
                     plan=state.plan,
                 )
 
+            loop_warnings: dict[str, str] = {}
             if self.loop_detector is not None:
                 for tc in response.tool_calls:
-                    loop_reason = self.loop_detector.record_and_check(tc)
-                    if loop_reason is not None:
+                    action, loop_msg = self.loop_detector.inspect(tc)
+                    if action == "stop" and loop_msg is not None:
                         state.status = "loop_detected"
-                        state.error = loop_reason
+                        state.error = loop_msg
                         if self.state_store is not None:
                             self.state_store.save_run_state(state)
                         if tracer:
@@ -552,7 +557,7 @@ class AgentRuntime:
                                 step=step,
                                 tool=tc.name,
                                 arguments=tc.arguments,
-                                reason=loop_reason,
+                                reason=loop_msg,
                             )
                             tracer.record(
                                 "run_end",
@@ -568,9 +573,19 @@ class AgentRuntime:
                             steps=state.step,
                             usage=state.usage,
                             trace_path=state.trace_path,
-                            error=loop_reason,
+                            error=loop_msg,
                             plan=state.plan,
                         )
+                    if action == "warn" and loop_msg is not None:
+                        loop_warnings[tc.id] = loop_msg
+                        if tracer:
+                            tracer.record(
+                                "loop_warning",
+                                step=step,
+                                tool=tc.name,
+                                arguments=tc.arguments,
+                                reason=loop_msg,
+                            )
 
             self._append_message(
                 state.run_id,
@@ -579,6 +594,7 @@ class AgentRuntime:
                     role="assistant",
                     content=response.content,
                     tool_calls=response.tool_calls,
+                    reasoning_content=response.reasoning_content,
                 ),
             )
             if self.state_store is not None:
@@ -590,6 +606,44 @@ class AgentRuntime:
                 tool_calls=response.tool_calls,
                 tracer=tracer,
             )
+
+            # Inject non-fatal runtime nudges (loop warnings or step budget notices)
+            # into tool observations so the model can self-correct.
+            if loop_warnings:
+                results = [
+                    ToolResult(
+                        call_id=r.call_id,
+                        name=r.name,
+                        output=f"{r.output}\n[runtime warning: {loop_warnings[r.call_id]}]",
+                        is_error=r.is_error,
+                        error_code=r.error_code,
+                    )
+                    if r.call_id in loop_warnings
+                    else r
+                    for r in results
+                ]
+
+            if (
+                budget_warn_step is not None
+                and not budget_warned
+                and step >= budget_warn_step
+                and results
+            ):
+                budget_warned = True
+                remaining = state.max_steps - step
+                last = results[-1]
+                results[-1] = ToolResult(
+                    call_id=last.call_id,
+                    name=last.name,
+                    output=(
+                        f"{last.output}\n"
+                        f"[runtime budget notice: step {step}/{state.max_steps} "
+                        f"({remaining} steps remaining) — prioritize applying edits and verifying fixes now]"
+                    ),
+                    is_error=last.is_error,
+                    error_code=last.error_code,
+                )
+
             self._append_message(
                 state.run_id,
                 messages,

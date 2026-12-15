@@ -37,6 +37,7 @@ class Message:
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_results: tuple[ToolResult, ...] = ()
+    reasoning_content: str = ""
 
 
 @dataclass
@@ -68,6 +69,7 @@ class ModelResponse:
     usage: Usage = field(default_factory=Usage)
     finish_reason: str = ""
     model: str = ""
+    reasoning_content: str = ""
 
 
 @dataclass

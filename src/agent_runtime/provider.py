@@ -114,6 +114,8 @@ def _serialize_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
                     for tc in msg.tool_calls
                 ],
             }
+            if msg.reasoning_content:
+                entry["reasoning_content"] = msg.reasoning_content
             serialized.append(entry)
         else:
             serialized.append({"role": msg.role, "content": msg.content})
@@ -246,6 +248,7 @@ class OpenAICompatibleProvider:
             usage=_parse_usage(body.get("usage")),
             finish_reason=choice.get("finish_reason") or "",
             model=body.get("model") or self.model,
+            reasoning_content=msg.get("reasoning_content") or "",
         )
 
 

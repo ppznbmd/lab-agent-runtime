@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import tempfile
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -263,7 +264,8 @@ class TerminalBenchRunner:
         max_steps_override: int | None = None,
         llm_retry: RetryPolicy | None = None,
         tool_retry: RetryPolicy | None = None,
-        loop_detector_limit: int | None = 3,
+        loop_detector_limit: int | None = 4,
+        loop_warn_at: int | None = 2,
         context_manager: ContextManager | None = None,
     ):
         self.trace_dir = Path(trace_dir)
@@ -272,6 +274,7 @@ class TerminalBenchRunner:
         self.llm_retry = llm_retry or RetryPolicy(max_attempts=3, initial_delay=0.2)
         self.tool_retry = tool_retry or RetryPolicy(max_attempts=2, initial_delay=0.1)
         self.loop_detector_limit = loop_detector_limit
+        self.loop_warn_at = loop_warn_at
         self.context_manager = context_manager
 
     async def run(
@@ -308,7 +311,12 @@ class TerminalBenchRunner:
                         model_name = provider.model
                         tools = DockerSandboxTools(sandbox)
                         loop_detector = (
-                            LoopDetector(max_identical_calls=self.loop_detector_limit)
+                            LoopDetector(
+                                max_identical_calls=self.loop_detector_limit,
+                                warn_at=self.loop_warn_at
+                                if self.loop_warn_at and self.loop_warn_at < self.loop_detector_limit
+                                else None,
+                            )
                             if self.loop_detector_limit
                             else None
                         )
@@ -325,7 +333,7 @@ class TerminalBenchRunner:
                             loop_detector=loop_detector,
                             context_manager=self.context_manager,
                         )
-                        run_id = f"tbench-{task.name}-t{trial_idx}"
+                        run_id = f"tbench-{task.name}-t{trial_idx}-{uuid.uuid4().hex[:6]}"
                         result = await runtime.run(
                             task.instruction, run_id=run_id, workspace=task.workdir
                         )

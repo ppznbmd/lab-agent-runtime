@@ -43,12 +43,25 @@ def is_transient_llm_error(exc: Exception) -> bool:
 
 
 class LoopDetector:
-    """Detects when the model gets stuck repeating identical tool calls."""
+    """Detects when the model gets stuck repeating identical tool calls.
 
-    def __init__(self, *, max_identical_calls: int = 3, window_size: int = 10):
+    Supports optional `warn_at` (nudge the model to change strategy) before
+    hard-stopping at `max_identical_calls`.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_identical_calls: int = 3,
+        warn_at: int | None = None,
+        window_size: int = 10,
+    ):
         if max_identical_calls < 2:
             raise ValueError("max_identical_calls must be at least 2.")
+        if warn_at is not None and not (2 <= warn_at < max_identical_calls):
+            raise ValueError("warn_at must satisfy 2 <= warn_at < max_identical_calls.")
         self.max_identical_calls = max_identical_calls
+        self.warn_at = warn_at
         self.window_size = window_size
         self._recent: deque[str] = deque(maxlen=window_size)
 
@@ -61,13 +74,25 @@ class LoopDetector:
         return f"{call.name}:{canonical_args}"
 
     def record_and_check(self, call: ToolCall) -> str | None:
-        """Record a tool call and return a reason string if a loop is detected."""
+        """Record a tool call and return a hard-stop reason if limit is reached."""
+        action, msg = self.inspect(call)
+        return msg if action == "stop" else None
+
+    def inspect(self, call: ToolCall) -> tuple[str | None, str | None]:
+        """Record a tool call and return ('warn' | 'stop' | None, message)."""
         sig = self.signature(call)
         self._recent.append(sig)
         count = sum(1 for item in self._recent if item == sig)
         if count >= self.max_identical_calls:
             return (
+                "stop",
                 f"Detected repetitive loop: '{call.name}' called {count} times "
-                f"with identical arguments within the last {len(self._recent)} tool calls."
+                f"with identical arguments within the last {len(self._recent)} tool calls.",
             )
-        return None
+        if self.warn_at is not None and count == self.warn_at:
+            return (
+                "warn",
+                f"You already called '{call.name}' {count} times with identical arguments. "
+                "Do not repeat the same command; change strategy, apply edits, or run a targeted test.",
+            )
+        return None, None

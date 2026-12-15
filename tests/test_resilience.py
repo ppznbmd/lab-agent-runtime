@@ -77,6 +77,43 @@ async def test_loop_detector_stops_identical_tool_calls(tmp_path: Path) -> None:
     assert any(e["event"] == "loop_detected" for e in events)
 
 
+async def test_loop_detector_warns_before_stopping_and_allows_recovery(tmp_path: Path) -> None:
+    trace_dir = tmp_path / "traces"
+    provider = FakeProvider(
+        [
+            ModelResponse(
+                tool_calls=(ToolCall(id="c1", name="list_dir", arguments={"path": "."}),),
+                finish_reason="tool_calls",
+            ),
+            # 2nd identical call triggers a runtime warning nudge instead of aborting
+            ModelResponse(
+                tool_calls=(ToolCall(id="c2", name="list_dir", arguments={"path": "."}),),
+                finish_reason="tool_calls",
+            ),
+            # Model sees the warning and changes strategy
+            ModelResponse(
+                content="Changed strategy after loop warning.",
+                finish_reason="stop",
+            ),
+        ]
+    )
+
+    runtime = AgentRuntime(
+        provider,
+        SandboxTools(tmp_path),
+        max_steps=10,
+        trace_dir=trace_dir,
+        loop_detector=LoopDetector(max_identical_calls=4, warn_at=2),
+    )
+    result = await runtime.run("Recover from loop warning", run_id="loop-warn-recover")
+
+    assert result.status == "completed"
+    step3_tool_msg = provider.recorded_calls[2][-1]
+    assert "[runtime warning:" in step3_tool_msg.tool_results[0].output
+    events = [json.loads(line) for line in Path(result.trace_path).read_text().splitlines()]
+    assert any(e["event"] == "loop_warning" for e in events)
+
+
 async def test_non_idempotent_tool_refuses_blind_retry(tmp_path: Path) -> None:
     trace_dir = tmp_path / "traces"
 

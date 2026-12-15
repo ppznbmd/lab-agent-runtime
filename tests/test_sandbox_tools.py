@@ -37,3 +37,25 @@ async def test_run_command_returns_stdout_and_exit_code(tmp_path: Path) -> None:
     assert not res.is_error
     assert "exit_code: 0" in res.output
     assert "hi-from-sandbox" in res.output
+
+
+async def test_edit_file_replaces_exact_block_and_guards_ambiguity(tmp_path: Path) -> None:
+    tools = SandboxTools(tmp_path)
+    (tmp_path / "code.py").write_text("x = 1\ny = 1\n", encoding="utf-8")
+
+    # Ambiguous target without replace_all fails cleanly.
+    amb = await tools.execute(
+        ToolCall(id="1", name="edit_file", arguments={"path": "code.py", "target": "1", "replacement": "2"})
+    )
+    assert amb.is_error is True
+
+    # Exact unique target succeeds.
+    ok = await tools.execute(
+        ToolCall(
+            id="2",
+            name="edit_file",
+            arguments={"path": "code.py", "target": "y = 1", "replacement": "y = 42"},
+        )
+    )
+    assert not ok.is_error
+    assert (tmp_path / "code.py").read_text(encoding="utf-8") == "x = 1\ny = 42\n"
