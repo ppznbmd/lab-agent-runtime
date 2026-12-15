@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from .provider import LLMProvider
-from .tools import ToolExecutor
+from .tool_layer import ToolExecutor
 from .trace import TraceWriter
 from .types import Message, RunResult, ToolResult, Usage
 
@@ -135,7 +135,7 @@ class AgentRuntime:
             results: list[ToolResult] = []
             for tc in response.tool_calls:
                 tool_started = time.perf_counter()
-                result = await self.tools.execute(tc.id, tc.name, tc.arguments)
+                result = await self.tools.execute(tc)
                 tool_ms = round((time.perf_counter() - tool_started) * 1000, 1)
                 results.append(result)
                 if tracer:
@@ -147,6 +147,7 @@ class AgentRuntime:
                         arguments=tc.arguments,
                         duration_ms=tool_ms,
                         is_error=result.is_error,
+                        error_code=result.error_code,
                         output_preview=result.output[:500],
                         output_chars=len(result.output),
                     )

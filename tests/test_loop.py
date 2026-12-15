@@ -94,7 +94,8 @@ async def test_unknown_tool_returns_error_observation(tmp_path: Path) -> None:
     tool_msg = second_call_messages[-1]
     assert tool_msg.role == "tool"
     assert tool_msg.tool_results[0].is_error is True
-    assert "unknown tool" in tool_msg.tool_results[0].output
+    assert tool_msg.tool_results[0].error_code == "unknown_tool"
+    assert "unknown tool" in tool_msg.tool_results[0].output.lower()
 
 
 async def test_max_steps_exceeded(tmp_path: Path) -> None:

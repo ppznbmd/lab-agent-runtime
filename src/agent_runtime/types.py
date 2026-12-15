@@ -19,6 +19,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     raw_arguments: str = ""
+    parse_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class ToolResult:
     name: str
     output: str
     is_error: bool = False
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)

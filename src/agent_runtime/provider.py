@@ -201,19 +201,42 @@ class OpenAICompatibleProvider:
         parsed_calls: list[ToolCall] = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                if not isinstance(args, dict):
+            raw_args = fn.get("arguments")
+            if raw_args is None or raw_args == "":
+                raw_args_str = "{}"
+                args: dict[str, Any] = {}
+                parse_error: str | None = None
+            elif isinstance(raw_args, str):
+                raw_args_str = raw_args
+                try:
+                    decoded = json.loads(raw_args)
+                    if isinstance(decoded, dict):
+                        args = decoded
+                        parse_error = None
+                    else:
+                        args = {}
+                        parse_error = (
+                            f"Expected JSON object for arguments, got {type(decoded).__name__}."
+                        )
+                except json.JSONDecodeError as exc:
                     args = {}
-            except json.JSONDecodeError:
+                    parse_error = f"Malformed JSON arguments: {exc}"
+            elif isinstance(raw_args, dict):
+                raw_args_str = json.dumps(raw_args, ensure_ascii=False)
+                args = dict(raw_args)
+                parse_error = None
+            else:
+                raw_args_str = str(raw_args)
                 args = {}
+                parse_error = f"Unexpected arguments type: {type(raw_args).__name__}."
+
             parsed_calls.append(
                 ToolCall(
                     id=tc.get("id", ""),
                     name=fn.get("name", ""),
                     arguments=args,
-                    raw_arguments=raw_args if isinstance(raw_args, str) else json.dumps(raw_args),
+                    raw_arguments=raw_args_str,
+                    parse_error=parse_error,
                 )
             )
 

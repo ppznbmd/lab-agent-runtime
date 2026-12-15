@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .loop import AgentRuntime
 from .provider import PROVIDER_PRESETS, create_provider
+from .tool_layer import ToolPolicy
 from .tools import SandboxTools
 
 
@@ -29,6 +30,8 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
     run_p.add_argument("--api-key-env", default=None, help="Environment variable holding the API key.")
     run_p.add_argument("--max-steps", type=int, default=15, help="Maximum LLM loop steps.")
+    run_p.add_argument("--command-timeout", type=float, default=30.0, help="Timeout in seconds for shell commands.")
+    run_p.add_argument("--read-only", action="store_true", help="Restrict tools to read-only permissions.")
     run_p.add_argument("--trace-dir", default="runs", help="Directory to store JSONL traces.")
 
     trace_p = sub.add_parser("trace", help="Print a compact summary of a JSONL trace file.")
@@ -53,7 +56,8 @@ def _print_trace(path: Path) -> None:
                 f"tokens={u['total_tokens']} (cached={u['cached_tokens']}) | {calls}"
             )
         elif kind == "tool_call":
-            status = "ERR" if ev["is_error"] else "ok"
+            err_code = ev.get("error_code")
+            status = f"ERR:{err_code}" if ev["is_error"] else "ok"
             print(
                 f"         tool {ev['name']}({ev['arguments']}) -> {status} "
                 f"({ev['duration_ms']}ms, {ev['output_chars']} chars)"
@@ -82,7 +86,12 @@ def main(argv: list[str] | None = None) -> int:
         base_url=args.base_url,
         api_key_env=args.api_key_env,
     )
-    tools = SandboxTools(args.workspace)
+    policy = ToolPolicy.read_only() if args.read_only else ToolPolicy()
+    tools = SandboxTools(
+        args.workspace,
+        policy=policy,
+        command_timeout=args.command_timeout,
+    )
     runtime = AgentRuntime(provider, tools, max_steps=args.max_steps, trace_dir=args.trace_dir)
     result = asyncio.run(runtime.run(args.task))
 
