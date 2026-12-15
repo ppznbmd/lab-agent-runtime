@@ -1,4 +1,4 @@
-"""CLI entrypoint for running tasks and inspecting traces."""
+"""CLI entrypoint for running tasks, resuming checkpoints, and inspecting traces."""
 
 from __future__ import annotations
 
@@ -9,9 +9,22 @@ import sys
 from pathlib import Path
 
 from .loop import AgentRuntime
+from .memory_tools import register_memory_tools
 from .provider import PROVIDER_PRESETS, create_provider
+from .state import StateStore
 from .tool_layer import ToolPolicy
 from .tools import SandboxTools
+
+
+def _add_provider_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--provider",
+        default="deepseek",
+        help=f"Provider preset ({', '.join(PROVIDER_PRESETS)}) or custom name.",
+    )
+    parser.add_argument("--model", default=None, help="Override model ID.")
+    parser.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
+    parser.add_argument("--api-key-env", default=None, help="Environment variable holding the API key.")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -21,18 +34,27 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Run a task inside a workspace sandbox.")
     run_p.add_argument("--workspace", required=True, help="Path to sandbox workspace directory.")
     run_p.add_argument("--task", required=True, help="Task prompt for the agent.")
-    run_p.add_argument(
-        "--provider",
-        default="deepseek",
-        help=f"Provider preset ({', '.join(PROVIDER_PRESETS)}) or custom name.",
-    )
-    run_p.add_argument("--model", default=None, help="Override model ID.")
-    run_p.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL.")
-    run_p.add_argument("--api-key-env", default=None, help="Environment variable holding the API key.")
+    _add_provider_args(run_p)
     run_p.add_argument("--max-steps", type=int, default=15, help="Maximum LLM loop steps.")
     run_p.add_argument("--command-timeout", type=float, default=30.0, help="Timeout in seconds for shell commands.")
     run_p.add_argument("--read-only", action="store_true", help="Restrict tools to read-only permissions.")
     run_p.add_argument("--trace-dir", default="runs", help="Directory to store JSONL traces.")
+    run_p.add_argument("--state-db", default="runs/state.db", help="SQLite database for checkpoints and memory.")
+    run_p.add_argument("--memory-namespace", default="default", help="Namespace for persistent memory tools.")
+
+    resume_p = sub.add_parser("resume", help="Resume a saved run from its last SQLite checkpoint.")
+    resume_p.add_argument("run_id", help="Run ID to resume.")
+    resume_p.add_argument("--workspace", default=None, help="Override workspace path (defaults to saved workspace).")
+    _add_provider_args(resume_p)
+    resume_p.add_argument("--max-steps", type=int, default=None, help="Override maximum loop steps.")
+    resume_p.add_argument("--command-timeout", type=float, default=30.0, help="Timeout in seconds for shell commands.")
+    resume_p.add_argument("--read-only", action="store_true", help="Restrict tools to read-only permissions.")
+    resume_p.add_argument("--state-db", default="runs/state.db", help="SQLite database for checkpoints and memory.")
+    resume_p.add_argument("--memory-namespace", default="default", help="Namespace for persistent memory tools.")
+
+    runs_p = sub.add_parser("runs", help="List saved runs in the SQLite state store.")
+    runs_p.add_argument("--state-db", default="runs/state.db", help="SQLite database path.")
+    runs_p.add_argument("--limit", type=int, default=20, help="Maximum number of runs to display.")
 
     trace_p = sub.add_parser("trace", help="Print a compact summary of a JSONL trace file.")
     trace_p.add_argument("path", help="Path to the .jsonl trace file.")
@@ -46,8 +68,13 @@ def _print_trace(path: Path) -> None:
         kind = ev["event"]
         step = ev.get("step", "-")
         if kind == "run_start":
-            print(f"[start] run={ev['run_id']} provider={ev['provider']} model={ev['model']}")
-            print(f"        task={ev['task']}")
+            print(f"[start]  run={ev['run_id']} provider={ev['provider']} model={ev['model']}")
+            print(f"         task={ev['task']}")
+        elif kind == "run_resume":
+            print(
+                f"[resume] from_step={ev['from_step']} max_steps={ev['max_steps']} "
+                f"provider={ev['provider']} model={ev['model']}"
+            )
         elif kind == "llm_call":
             u = ev["usage"]
             calls = ", ".join(tc["name"] for tc in ev["tool_calls"]) or "(final reply)"
@@ -62,15 +89,32 @@ def _print_trace(path: Path) -> None:
                 f"         tool {ev['name']}({ev['arguments']}) -> {status} "
                 f"({ev['duration_ms']}ms, {ev['output_chars']} chars)"
             )
+        elif kind == "tool_reused":
+            print(f"         tool {ev['name']} (call_id={ev['call_id']}) -> REUSED from checkpoint")
         elif kind == "llm_error":
             print(f"[step {step}] llm_error: {ev['error']}")
         elif kind == "run_end":
             u = ev["usage"]
             print(
-                f"[end]   status={ev['status']} steps={ev['steps']} "
+                f"[end]    status={ev['status']} steps={ev['steps']} "
                 f"duration={ev['duration_ms']}ms total_tokens={u['total_tokens']} "
                 f"(cached={u['cached_tokens']})"
             )
+
+
+def _print_result(result) -> None:
+    print(f"Run ID: {result.run_id}")
+    print(
+        f"Status: {result.status} ({result.steps} steps, "
+        f"{result.usage.total_tokens} tokens, {result.usage.cached_tokens} cached)"
+    )
+    if result.trace_path:
+        print(f"Trace:  {result.trace_path}")
+    if result.error:
+        print(f"Error:  {result.error}", file=sys.stderr)
+    if result.final_output:
+        print("\n--- Final Output ---")
+        print(result.final_output)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,32 +124,76 @@ def main(argv: list[str] | None = None) -> int:
         _print_trace(Path(args.path))
         return 0
 
-    provider = create_provider(
-        args.provider,
-        model=args.model,
-        base_url=args.base_url,
-        api_key_env=args.api_key_env,
-    )
-    policy = ToolPolicy.read_only() if args.read_only else ToolPolicy()
-    tools = SandboxTools(
-        args.workspace,
-        policy=policy,
-        command_timeout=args.command_timeout,
-    )
-    runtime = AgentRuntime(provider, tools, max_steps=args.max_steps, trace_dir=args.trace_dir)
-    result = asyncio.run(runtime.run(args.task))
+    if args.command == "runs":
+        store = StateStore(args.state_db)
+        try:
+            runs = store.list_runs(limit=args.limit)
+            if not runs:
+                print("No runs recorded.")
+                return 0
+            for r in runs:
+                print(
+                    f"{r.run_id} | {r.status:<18} | step {r.step}/{r.max_steps} | "
+                    f"{r.usage.total_tokens} tok | {r.task[:60]}"
+                )
+            return 0
+        finally:
+            store.close()
 
-    print(f"Run ID: {result.run_id}")
-    print(f"Status: {result.status} ({result.steps} steps, {result.usage.total_tokens} tokens, {result.usage.cached_tokens} cached)")
-    if result.trace_path:
-        print(f"Trace:  {result.trace_path}")
-    if result.error:
-        print(f"Error:  {result.error}", file=sys.stderr)
-    if result.final_output:
-        print("\n--- Final Output ---")
-        print(result.final_output)
+    store = StateStore(args.state_db)
+    try:
+        provider = create_provider(
+            args.provider,
+            model=args.model,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+        )
+        policy = ToolPolicy.read_only() if args.read_only else ToolPolicy()
 
-    return 0 if result.status == "completed" else 1
+        if args.command == "run":
+            tools = SandboxTools(
+                args.workspace,
+                policy=policy,
+                command_timeout=args.command_timeout,
+            )
+            register_memory_tools(tools, store, namespace=args.memory_namespace)
+            runtime = AgentRuntime(
+                provider,
+                tools,
+                max_steps=args.max_steps,
+                trace_dir=args.trace_dir,
+                state_store=store,
+            )
+            result = asyncio.run(
+                runtime.run(args.task, workspace=str(Path(args.workspace).resolve()))
+            )
+            _print_result(result)
+            return 0 if result.status == "completed" else 1
+
+        if args.command == "resume":
+            checkpoint = store.load_checkpoint(args.run_id)
+            workspace = args.workspace or checkpoint.state.workspace
+            if not workspace:
+                raise ValueError("Workspace path is required (none saved in checkpoint).")
+            tools = SandboxTools(
+                workspace,
+                policy=policy,
+                command_timeout=args.command_timeout,
+            )
+            register_memory_tools(tools, store, namespace=args.memory_namespace)
+            runtime = AgentRuntime(
+                provider,
+                tools,
+                max_steps=args.max_steps or checkpoint.state.max_steps,
+                state_store=store,
+            )
+            result = asyncio.run(runtime.resume(args.run_id, max_steps=args.max_steps))
+            _print_result(result)
+            return 0 if result.status == "completed" else 1
+    finally:
+        store.close()
+
+    return 1
 
 
 if __name__ == "__main__":

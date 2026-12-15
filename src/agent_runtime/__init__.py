@@ -1,7 +1,15 @@
 """Incremental agent runtime built from scratch."""
 
 from .loop import AgentRuntime
+from .memory_tools import register_memory_tools
 from .provider import FakeProvider, LLMProvider, OpenAICompatibleProvider, create_provider
+from .state import (
+    ExecutionState,
+    MemoryItem,
+    RunCheckpoint,
+    StateStore,
+    ToolExecutionRecord,
+)
 from .tool_layer import (
     ToolDefinition,
     ToolErrorCode,
@@ -17,17 +25,22 @@ from .types import Message, ModelResponse, RunResult, ToolCall, ToolResult, Tool
 __all__ = [
     "AgentRuntime",
     "CommandPolicy",
+    "ExecutionState",
     "FakeProvider",
     "LLMProvider",
+    "MemoryItem",
     "Message",
     "ModelResponse",
     "OpenAICompatibleProvider",
+    "RunCheckpoint",
     "RunResult",
     "SandboxPathError",
     "SandboxTools",
+    "StateStore",
     "ToolCall",
     "ToolDefinition",
     "ToolErrorCode",
+    "ToolExecutionRecord",
     "ToolExecutor",
     "ToolPermission",
     "ToolPolicy",
@@ -37,4 +50,5 @@ __all__ = [
     "TraceWriter",
     "Usage",
     "create_provider",
+    "register_memory_tools",
 ]
