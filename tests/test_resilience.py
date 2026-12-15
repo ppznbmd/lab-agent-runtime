@@ -114,6 +114,53 @@ async def test_loop_detector_warns_before_stopping_and_allows_recovery(tmp_path:
     assert any(e["event"] == "loop_warning" for e in events)
 
 
+async def test_edit_then_retest_cycle_does_not_trigger_false_loop(tmp_path: Path) -> None:
+    (tmp_path / "script.py").write_text("print('v0')\n", encoding="utf-8")
+
+    # Classic legitimate edit -> test -> edit -> test -> edit -> test cycle (4 identical run_command calls)
+    responses = []
+    for i in range(1, 5):
+        responses.append(
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id=f"run-{i}",
+                        name="run_command",
+                        arguments={"command": "python3 script.py"},
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+        responses.append(
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id=f"edit-{i}",
+                        name="edit_file",
+                        arguments={
+                            "path": "script.py",
+                            "target": f"v{i - 1}",
+                            "replacement": f"v{i}",
+                        },
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+    responses.append(ModelResponse(content="Finished iterating.", finish_reason="stop"))
+
+    runtime = AgentRuntime(
+        FakeProvider(responses),
+        SandboxTools(tmp_path),
+        max_steps=15,
+        trace_dir=None,
+        loop_detector=LoopDetector(max_identical_calls=3, warn_at=2),
+    )
+    result = await runtime.run("Iterate on script.py")
+    assert result.status == "completed"
+
+
 async def test_non_idempotent_tool_refuses_blind_retry(tmp_path: Path) -> None:
     trace_dir = tmp_path / "traces"
 

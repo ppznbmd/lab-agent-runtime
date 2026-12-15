@@ -21,7 +21,7 @@ from .planner import (
 from .provider import LLMProvider
 from .resilience import LoopDetector, RetryPolicy, is_transient_llm_error
 from .state import ExecutionState, StateStore, ToolExecutionRecord
-from .tool_layer import ToolExecutor, ToolRegistry
+from .tool_layer import ToolExecutor, ToolPermission, ToolRegistry
 from .trace import TraceWriter
 from .types import Message, ModelResponse, RunResult, ToolCall, ToolResult, ToolSpec, Usage
 
@@ -616,6 +616,16 @@ class AgentRuntime:
                 tool_calls=response.tool_calls,
                 tracer=tracer,
             )
+
+            # A successful write/edit mutates workspace state, so re-running the
+            # same test command afterwards is normal edit->test iteration, not a loop.
+            if self.loop_detector is not None and isinstance(self.tools, ToolRegistry):
+                for r in results:
+                    if not r.is_error:
+                        tdef = self.tools.get(r.name)
+                        if tdef is not None and tdef.permission == ToolPermission.WRITE:
+                            self.loop_detector.reset()
+                            break
 
             # Inject non-fatal runtime nudges (loop warnings or step budget notices)
             # into tool observations so the model can self-correct.
