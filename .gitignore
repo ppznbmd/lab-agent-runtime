@@ -4,5 +4,6 @@ __pycache__/
 .pytest_cache/
 .env
 runs/
+tasks_official/
 *.db
 *.sqlite3

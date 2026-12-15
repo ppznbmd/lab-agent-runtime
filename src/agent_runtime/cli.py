@@ -97,6 +97,8 @@ def _build_parser() -> argparse.ArgumentParser:
     tb_p.add_argument("--tasks-dir", default="tasks", help="Directory containing Terminal-Bench tasks.")
     tb_p.add_argument("--tasks", nargs="*", default=None, help="Subset of task names to run.")
     tb_p.add_argument("--trials", type=int, default=1, help="Number of trials per task.")
+    tb_p.add_argument("--max-steps", type=int, default=None, help="Override max_steps for all tasks.")
+    tb_p.add_argument("--context-budget", type=int, default=None, help="Optional token budget for context compaction.")
     tb_p.add_argument(
         "--planning",
         choices=[m.value for m in PlanningMode],
@@ -267,9 +269,16 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  oracle:  {check.oracle_output[:200]}")
             return 0 if all_ok else 1
 
+        ctx_mgr = (
+            ContextManager(ContextBudget(max_tokens=args.context_budget))
+            if args.context_budget
+            else None
+        )
         runner = TerminalBenchRunner(
             trace_dir=args.trace_dir,
             planning_mode=PlanningMode(args.planning),
+            max_steps_override=args.max_steps,
+            context_manager=ctx_mgr,
         )
         report = asyncio.run(
             runner.run(

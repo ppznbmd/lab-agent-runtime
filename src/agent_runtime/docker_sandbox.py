@@ -108,6 +108,20 @@ class DockerSandbox:
         if proc.returncode != 0:
             raise RuntimeError(f"docker cp failed: {proc.stderr or proc.stdout}")
 
+    def copy_from(self, container_path: str, local_path: Path | str) -> None:
+        if self.container_id is None:
+            raise RuntimeError("DockerSandbox is not started.")
+        dest = Path(local_path).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["docker", "cp", f"{self.container_id}:{container_path}", str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"docker cp (from) failed: {proc.stderr or proc.stdout}")
+
     async def exec_shell(
         self,
         command: str,

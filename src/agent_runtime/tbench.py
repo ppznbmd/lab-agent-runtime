@@ -1,8 +1,15 @@
-"""Phase 9 Terminal-Bench style task loader, oracle verifier, Docker runner, and pass^k metric."""
+"""Phase 9+ Terminal-Bench task loader, oracle verifier, Docker runner, and pass^k metric.
+
+Supports both:
+1. Simple single-container tasks (`tests/test_state.py` injected post-run).
+2. Official Harbor / `harbor-framework/terminal-bench` separate-verifier tasks
+   (`tests/Dockerfile` + `tests/test.sh` + `/logs/verifier/reward.txt`).
+"""
 
 from __future__ import annotations
 
 import math
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +38,17 @@ def pass_pow_k(successes: int, trials: int, k: int) -> float:
     return math.comb(successes, k) / math.comb(trials, k)
 
 
+def _detect_dockerfile_workdir(dockerfile_path: Path, default: str = "/workspace") -> str:
+    workdir = default
+    for raw in dockerfile_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line.upper().startswith("WORKDIR "):
+            candidate = line.split(None, 1)[1].strip()
+            if candidate:
+                workdir = candidate
+    return workdir
+
+
 @dataclass(frozen=True)
 class TBenchTask:
     name: str
@@ -38,43 +56,80 @@ class TBenchTask:
     instruction: str
     environment_dir: Path
     oracle_script: Path
-    test_file: Path
+    tests_dir: Path
+    test_file: Path | None = None
+    test_script: Path | None = None
+    verifier_dockerfile: Path | None = None
     difficulty: str = "medium"
     max_steps: int = 15
     command_timeout: float = 30.0
     network_mode: str = "none"
     workdir: str = "/workspace"
+    memory_limit: str = "512m"
+    cpus: str = "1.0"
 
     @property
     def image_tag(self) -> str:
         return f"lab-agent-tbench-{self.name}:latest"
+
+    @property
+    def verifier_image_tag(self) -> str:
+        return f"lab-agent-tbench-{self.name}-verifier:latest"
+
+    @property
+    def uses_separate_verifier(self) -> bool:
+        return self.verifier_dockerfile is not None and self.test_script is not None
 
 
 def load_tbench_task(task_dir: Path | str) -> TBenchTask:
     root = Path(task_dir).resolve()
     instruction_path = root / "instruction.md"
     env_dir = root / "environment"
+    env_dockerfile = env_dir / "Dockerfile"
     oracle_path = root / "solution" / "solve.sh"
-    test_path = root / "tests" / "test_state.py"
+    tests_dir = root / "tests"
+    test_state_path = tests_dir / "test_state.py"
+    test_sh_path = tests_dir / "test.sh"
+    verifier_dockerfile = tests_dir / "Dockerfile"
     toml_path = root / "task.toml"
 
-    for required in (instruction_path, env_dir / "Dockerfile", oracle_path, test_path):
+    for required in (instruction_path, env_dockerfile, oracle_path):
         if not required.exists():
             raise FileNotFoundError(f"Missing required Terminal-Bench file: {required}")
+    if not test_state_path.exists() and not test_sh_path.exists():
+        raise FileNotFoundError(
+            f"Task {root.name} must contain either tests/test_state.py or tests/test.sh"
+        )
 
     meta = tomllib.loads(toml_path.read_text(encoding="utf-8")) if toml_path.exists() else {}
+    env_meta = meta.get("environment") if isinstance(meta.get("environment"), dict) else {}
+    meta_section = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+
+    detected_workdir = _detect_dockerfile_workdir(env_dockerfile, default="/workspace")
+    workdir = str(meta.get("workdir") or env_meta.get("workdir") or detected_workdir)
+
+    memory_mb = env_meta.get("memory_mb")
+    memory_limit = f"{int(memory_mb)}m" if memory_mb else str(meta.get("memory_limit", "512m"))
+    cpus = str(env_meta.get("cpus") or meta.get("cpus") or "1.0")
+    difficulty = str(meta.get("difficulty") or meta_section.get("difficulty") or "medium")
+
     return TBenchTask(
-        name=meta.get("name") or root.name,
+        name=str(meta.get("name") or root.name),
         root_dir=root,
         instruction=instruction_path.read_text(encoding="utf-8").strip(),
         environment_dir=env_dir,
         oracle_script=oracle_path,
-        test_file=test_path,
-        difficulty=str(meta.get("difficulty", "medium")),
-        max_steps=int(meta.get("max_steps", 15)),
-        command_timeout=float(meta.get("command_timeout", 30.0)),
+        tests_dir=tests_dir,
+        test_file=test_state_path if test_state_path.exists() else None,
+        test_script=test_sh_path if test_sh_path.exists() else None,
+        verifier_dockerfile=verifier_dockerfile if verifier_dockerfile.exists() else None,
+        difficulty=difficulty,
+        max_steps=int(meta.get("max_steps", 25 if verifier_dockerfile.exists() else 15)),
+        command_timeout=float(meta.get("command_timeout", 60.0 if verifier_dockerfile.exists() else 30.0)),
         network_mode=str(meta.get("network_mode", "none")),
-        workdir=str(meta.get("workdir", "/workspace")),
+        workdir=workdir,
+        memory_limit=memory_limit,
+        cpus=cpus,
     )
 
 
@@ -89,9 +144,48 @@ def discover_tbench_tasks(tasks_dir: Path | str) -> list[TBenchTask]:
     return tasks
 
 
-async def _run_hidden_tests(sandbox: DockerSandbox, test_file: Path) -> tuple[bool, str]:
-    """Copy hidden test_state.py into /tests ONLY after execution finishes (anti-reward-hacking)."""
-    sandbox.copy_to(test_file, "/tests/test_state.py")
+async def _run_hidden_tests(sandbox: DockerSandbox, task: TBenchTask) -> tuple[bool, str]:
+    """Run hidden verification tests after agent execution finishes (anti-reward-hacking)."""
+    if task.uses_separate_verifier:
+        with tempfile.TemporaryDirectory(prefix=f"tbench-artifacts-{task.name}-") as tmp:
+            extracted = Path(tmp) / "workdir_copy"
+            sandbox.copy_from(task.workdir, extracted)
+
+            verifier_cfg = DockerSandboxConfig(
+                image=task.verifier_image_tag,
+                workdir="/",
+                memory_limit=task.memory_limit,
+                cpus=task.cpus,
+                pids_limit=256,
+                network_mode="none",
+                command_timeout=300.0,
+            )
+            with DockerSandbox(verifier_cfg) as verifier_sb:
+                # Replace target workdir inside verifier container with agent's workdir.
+                await verifier_sb.exec_shell(f"rm -rf {task.workdir} && mkdir -p {task.workdir}")
+                verifier_sb.copy_to(extracted, task.workdir)
+                # Copy contents out if docker cp nested `workdir_copy/` inside `task.workdir`.
+                await verifier_sb.exec_shell(
+                    f"if [ -d {task.workdir}/workdir_copy ]; then "
+                    f"cp -a {task.workdir}/workdir_copy/. {task.workdir}/ && rm -rf {task.workdir}/workdir_copy; "
+                    f"fi"
+                )
+                rc, out, err = await verifier_sb.exec_shell("bash /tests/test.sh", timeout=300.0)
+                reward_rc, reward_out, _ = await verifier_sb.exec_shell(
+                    "cat /logs/verifier/reward.txt 2>/dev/null || true", timeout=10.0
+                )
+                combined = (out + "\n" + err).strip()
+                reward_str = reward_out.strip()
+                if reward_rc == 0 and reward_str:
+                    try:
+                        passed = float(reward_str) >= 1.0
+                        return passed, f"reward={reward_str}\n{combined[-1000:]}"
+                    except ValueError:
+                        pass
+                return rc == 0, combined[-1000:]
+
+    assert task.test_file is not None
+    sandbox.copy_to(task.test_file, "/tests/test_state.py")
     rc, out, err = await sandbox.exec_shell("pytest -q /tests/test_state.py", timeout=60.0)
     combined = (out + "\n" + err).strip()
     return rc == 0, combined
@@ -110,24 +204,35 @@ class OracleCheckResult:
         return self.initial_failed_as_expected and self.oracle_passed
 
 
+def _build_task_images(task: TBenchTask) -> None:
+    build_docker_image(task.environment_dir, task.image_tag)
+    if task.uses_separate_verifier:
+        build_docker_image(task.tests_dir, task.verifier_image_tag)
+
+
 async def verify_oracle(task: TBenchTask) -> OracleCheckResult:
     """Validate a Terminal-Bench task: initial state MUST fail tests, oracle solve.sh MUST pass."""
-    build_docker_image(task.environment_dir, task.image_tag)
+    _build_task_images(task)
     cfg = DockerSandboxConfig(
         image=task.image_tag,
         workdir=task.workdir,
+        memory_limit=task.memory_limit,
+        cpus=task.cpus,
         network_mode=task.network_mode,
         command_timeout=task.command_timeout,
     )
 
     # 1. Confirm initial broken state fails hidden tests.
     with DockerSandbox(cfg) as sb_init:
-        init_passed, init_out = await _run_hidden_tests(sb_init, task.test_file)
+        init_passed, init_out = await _run_hidden_tests(sb_init, task)
 
     # 2. Confirm oracle solve.sh solves the task cleanly in a fresh container.
     with DockerSandbox(cfg) as sb_oracle:
-        sb_oracle.copy_to(task.oracle_script, "/tmp/solve.sh")
-        rc, out, err = await sb_oracle.exec_shell("sh /tmp/solve.sh", timeout=60.0)
+        sb_oracle.copy_to(task.oracle_script.parent, "/solution")
+        rc, out, err = await sb_oracle.exec_shell(
+            "if [ -d /solution/solution ]; then cp -a /solution/solution/. /solution/ && rm -rf /solution/solution; fi && bash /solution/solve.sh",
+            timeout=180.0,
+        )
         if rc != 0:
             return OracleCheckResult(
                 task_name=task.name,
@@ -136,7 +241,7 @@ async def verify_oracle(task: TBenchTask) -> OracleCheckResult:
                 initial_output=init_out,
                 oracle_output=f"solve.sh exited {rc}: {out}\n{err}",
             )
-        oracle_passed, oracle_out = await _run_hidden_tests(sb_oracle, task.test_file)
+        oracle_passed, oracle_out = await _run_hidden_tests(sb_oracle, task)
 
     return OracleCheckResult(
         task_name=task.name,
@@ -155,6 +260,7 @@ class TerminalBenchRunner:
         *,
         trace_dir: Path | str = "runs/tbench",
         planning_mode: PlanningMode = PlanningMode.NONE,
+        max_steps_override: int | None = None,
         llm_retry: RetryPolicy | None = None,
         tool_retry: RetryPolicy | None = None,
         loop_detector_limit: int | None = 3,
@@ -162,6 +268,7 @@ class TerminalBenchRunner:
     ):
         self.trace_dir = Path(trace_dir)
         self.planning_mode = planning_mode
+        self.max_steps_override = max_steps_override
         self.llm_retry = llm_retry or RetryPolicy(max_attempts=3, initial_delay=0.2)
         self.tool_retry = tool_retry or RetryPolicy(max_attempts=2, initial_delay=0.1)
         self.loop_detector_limit = loop_detector_limit
@@ -182,10 +289,12 @@ class TerminalBenchRunner:
         model_name = ""
 
         for task in tasks:
-            build_docker_image(task.environment_dir, task.image_tag)
+            _build_task_images(task)
             cfg = DockerSandboxConfig(
                 image=task.image_tag,
                 workdir=task.workdir,
+                memory_limit=task.memory_limit,
+                cpus=task.cpus,
                 network_mode=task.network_mode,
                 command_timeout=task.command_timeout,
             )
@@ -203,10 +312,11 @@ class TerminalBenchRunner:
                             if self.loop_detector_limit
                             else None
                         )
+                        max_steps = self.max_steps_override or task.max_steps
                         runtime = AgentRuntime(
                             provider,
                             tools,
-                            max_steps=task.max_steps,
+                            max_steps=max_steps,
                             trace_dir=self.trace_dir,
                             state_store=store,
                             planning_mode=self.planning_mode,
@@ -219,7 +329,7 @@ class TerminalBenchRunner:
                         result = await runtime.run(
                             task.instruction, run_id=run_id, workspace=task.workdir
                         )
-                        passed, reason = await _run_hidden_tests(sandbox, task.test_file)
+                        passed, reason = await _run_hidden_tests(sandbox, task)
 
                         summary: TraceSummary | None = (
                             analyze_trace(result.trace_path) if result.trace_path else None
