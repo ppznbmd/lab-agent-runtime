@@ -10,8 +10,8 @@ An incremental agent runtime built from scratch. The goal is to build the simple
 4. **Planning and task decomposition** — explicit `TaskPlan` state, upfront vs. incremental planning tools, and replanning on failure *(done)*
 5. **Retries, loop detection, and idempotency** — exponential backoff retries, repetitive loop detection, idempotency guards, and a local HTTP+SQLite orders API with fault injection *(done)*
 6. **Context management** — token budgets, old tool-output pruning, safe summarization, and selective SQLite history retrieval *(done)*
-7. **Evaluation harness and observability** — verifiable task suite, repeated trials with variance reporting, trace analyzer, and cost estimation *(current)*
-8. **Multi-agent coordination and chaos testing** — delegation, shared vs. isolated memory, concurrency, restarts
+7. **Evaluation harness and observability** — verifiable task suite, repeated trials with variance reporting, trace analyzer, and cost estimation *(done)*
+8. **Multi-agent coordination and chaos testing** — specialized roles, message bus, shared vs. isolated memory, parallel delegation, failure propagation, concurrent SQLite/API stress, and crash-restart recovery *(done)*
 
 ## Quick start
 
