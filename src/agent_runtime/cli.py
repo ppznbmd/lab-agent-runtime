@@ -101,6 +101,19 @@ def _build_parser() -> argparse.ArgumentParser:
     resume_p.add_argument("--state-db", default="runs/state.db", help="SQLite database for checkpoints and memory.")
     resume_p.add_argument("--memory-namespace", default="default", help="Namespace for persistent memory tools.")
 
+    chat_p = sub.add_parser("chat", help="Interactive multi-turn session in a workspace (default command).")
+    chat_p.add_argument("--workspace", default=".", help="Workspace directory (default: current directory).")
+    _add_provider_args(chat_p)
+    chat_p.add_argument("--no-stream", action="store_true", help="Disable SSE streaming.")
+    chat_p.add_argument("--show-thinking", action="store_true", help="Stream reasoning text in dim style.")
+    chat_p.add_argument("--max-steps", type=int, default=50, help="Step budget per user turn.")
+    chat_p.add_argument("--context-budget", type=int, default=80_000, help="Context token budget (0 disables compaction).")
+    chat_p.add_argument("--command-timeout", type=float, default=120.0, help="Timeout in seconds for shell commands.")
+    chat_p.add_argument("--state-db", default=None, help="SQLite state DB (default: ~/.local/share/agent-runtime/state.db).")
+    chat_p.add_argument("--trace-dir", default=None, help="Trace directory (default: ~/.local/share/agent-runtime/traces).")
+    chat_p.add_argument("-c", "--continue", dest="continue_last", action="store_true", help="Resume the latest session in this workspace.")
+    chat_p.add_argument("-r", "--resume", dest="resume_id", default=None, help="Resume a session by run_id.")
+
     runs_p = sub.add_parser("runs", help="List saved runs in the SQLite state store.")
     runs_p.add_argument("--state-db", default="runs/state.db", help="SQLite database path.")
     runs_p.add_argument("--limit", type=int, default=20, help="Maximum number of runs to display.")
@@ -245,8 +258,38 @@ def _print_result(result) -> None:
         print(result.final_output)
 
 
+_SUBCOMMANDS = ("run", "chat", "resume", "runs", "trace", "eval", "tbench")
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # No subcommand (`lar`, `lar -c`, `lar --model x`) means an interactive chat.
+    if not argv or (argv[0] not in _SUBCOMMANDS and argv[0] not in ("-h", "--help")):
+        argv.insert(0, "chat")
     args = _build_parser().parse_args(argv)
+
+    if args.command == "chat":
+        from .chat import ChatOptions, run_chat
+
+        options = ChatOptions(
+            workspace=Path(args.workspace),
+            provider=args.provider,
+            model=args.model,
+            base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            thinking=None if args.thinking is None else args.thinking == "on",
+            reasoning_effort=args.reasoning_effort,
+            stream=not args.no_stream,
+            show_thinking=args.show_thinking,
+            max_turn_steps=args.max_steps,
+            context_budget=args.context_budget,
+            command_timeout=args.command_timeout,
+            state_db=Path(args.state_db) if args.state_db else None,
+            trace_dir=Path(args.trace_dir) if args.trace_dir else None,
+            continue_last=args.continue_last,
+            resume_id=args.resume_id,
+        )
+        return asyncio.run(run_chat(options))
 
     if args.command == "trace":
         trace_path = Path(args.path)

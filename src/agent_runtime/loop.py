@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from .context import ContextManager, register_history_tools
+from .context import ContextCompactionStats, ContextManager, register_history_tools
 from .hooks import RuntimeHooks
 from .planner import (
     INCREMENTAL_PLANNING_INSTRUCTIONS,
@@ -73,6 +73,8 @@ class AgentRuntime:
         self._active_state: ExecutionState | None = None
         self._active_tracer: TraceWriter | None = None
         self._next_msg_seq: int = 0
+        self._session_state: ExecutionState | None = None
+        self._session_messages: list[Message] = []
         self._plan_holder = PlanHolder(on_change=self._on_plan_change)
 
         if self.planning_mode == PlanningMode.INCREMENTAL and isinstance(self.tools, ToolRegistry):
@@ -285,6 +287,170 @@ class AgentRuntime:
             tracer=tracer,
             start_step=state.step + 1,
         )
+
+    # ------------------------------------------------------------------
+    # Multi-turn sessions (interactive chat)
+    # ------------------------------------------------------------------
+
+    @property
+    def session_state(self) -> ExecutionState | None:
+        """Execution state of the active multi-turn session, if any."""
+        return self._session_state
+
+    @property
+    def session_messages(self) -> list[Message]:
+        """Current in-memory (possibly compacted) message window of the session."""
+        return self._session_messages
+
+    def _start_session(self, user_message: str, run_id: str, workspace: str | None) -> None:
+        trace_path = (self.trace_dir / f"{run_id}.jsonl") if self.trace_dir else None
+        system_prompt = self._effective_system_prompt()
+        state = ExecutionState(
+            run_id=run_id,
+            task=user_message,
+            status="running",
+            step=0,
+            max_steps=0,
+            provider_name=self.provider.name,
+            model_name=self.provider.model,
+            system_prompt=system_prompt,
+            usage=Usage(),
+            trace_path=str(trace_path) if trace_path else None,
+            workspace=workspace,
+        )
+        messages = [Message(role="system", content=system_prompt)]
+        if self.state_store is not None:
+            self.state_store.save_run_state(state)
+            self.state_store.append_message(run_id, 0, messages[0])
+        self._next_msg_seq = 1
+        self._session_state = state
+        self._session_messages = messages
+        if self.context_manager is not None:
+            self.context_manager.reset_calibration()
+        tracer = self._session_tracer(state)
+        if tracer:
+            tracer.record(
+                "run_start",
+                provider=self.provider.name,
+                model=self.provider.model,
+                max_steps=self.max_steps,
+                planning_mode=self.planning_mode.value,
+                task=user_message,
+                tools=[t.name for t in self.tools.specs()],
+                session=True,
+            )
+
+    def _load_session(self, run_id: str) -> None:
+        if self.state_store is None:
+            raise RuntimeError("Cannot reattach to a session without a configured StateStore.")
+        checkpoint = self.state_store.load_checkpoint(run_id)
+        self._session_state = checkpoint.state
+        self._session_messages = checkpoint.messages
+        self._next_msg_seq = len(checkpoint.messages)
+        self._plan_holder.plan = checkpoint.state.plan
+        if self.context_manager is not None:
+            self.context_manager.reset_calibration()
+
+    def attach_session(self, run_id: str) -> ExecutionState:
+        """Load a stored session as the active one (any previous status)."""
+        self._load_session(run_id)
+        assert self._session_state is not None
+        return self._session_state
+
+    def _session_tracer(self, state: ExecutionState) -> TraceWriter | None:
+        if not state.trace_path:
+            return None
+        return TraceWriter(state.trace_path, state.run_id, on_event=self.on_trace_event)
+
+    def end_session(self) -> None:
+        """Forget the in-memory session; the next `run_turn` without run_id starts a new one."""
+        self._session_state = None
+        self._session_messages = []
+
+    async def run_turn(
+        self,
+        user_message: str,
+        *,
+        run_id: str | None = None,
+        workspace: str | None = None,
+        max_turn_steps: int | None = None,
+    ) -> RunResult:
+        """Run one user turn of a multi-turn session.
+
+        - No active session and no `run_id`: start a new session.
+        - `run_id` of a stored session other than the active one: reattach to it,
+          whatever its previous status (completed, interrupted, error, ...).
+        - Otherwise continue the active session, keeping its compacted window so the
+          prompt prefix (and the provider's prompt cache) stays stable across turns.
+
+        Each turn gets a fresh step budget of `max_turn_steps` (default: `max_steps`).
+        """
+        active = self._session_state
+        if run_id is not None and (active is None or active.run_id != run_id):
+            exists = False
+            if self.state_store is not None:
+                try:
+                    self._load_session(run_id)
+                    exists = True
+                except KeyError:
+                    exists = False
+            if not exists:
+                self._start_session(user_message, run_id, workspace)
+        elif active is None:
+            self._start_session(user_message, f"run-{uuid.uuid4().hex[:10]}", workspace)
+
+        state = self._session_state
+        assert state is not None
+        messages = self._session_messages
+        tracer = self._session_tracer(state)
+        self._active_state = state
+        self._active_tracer = tracer
+
+        # A session that crashed or was killed mid-batch may end on unanswered tool calls.
+        self._repair_dangling_tool_calls(state, messages)
+
+        budget = max_turn_steps if max_turn_steps is not None else self.max_steps
+        state.max_steps = state.step + max(1, budget)
+        state.status = "running"
+        state.error = None
+        state.provider_name = self.provider.name
+        state.model_name = self.provider.model
+        if self.loop_detector is not None:
+            self.loop_detector.reset()
+
+        self._append_message(state.run_id, messages, Message(role="user", content=user_message))
+        if self.state_store is not None:
+            self.state_store.save_run_state(state)
+        if tracer:
+            tracer.record(
+                "turn_start",
+                step=state.step,
+                max_steps=state.max_steps,
+                user_message=user_message,
+            )
+
+        return await self._execute_loop(
+            state=state,
+            messages=messages,
+            tracer=tracer,
+            start_step=state.step + 1,
+        )
+
+    async def compact_now(self) -> ContextCompactionStats | None:
+        """Compact the active session window immediately (e.g. `/compact`)."""
+        if self.context_manager is None or not self._session_messages:
+            return None
+        messages = self._session_messages
+        compacted, stats = await self.context_manager.prepare(messages, force=True)
+        if stats is None:
+            return None
+        messages[:] = compacted
+        state = self._session_state
+        if state is not None:
+            tracer = self._session_tracer(state)
+            if tracer:
+                tracer.record("context_compacted", step=state.step, manual=True, **stats.to_dict())
+        return stats
 
     def _append_message(self, run_id: str, messages: list[Message], msg: Message) -> None:
         seq = self._next_msg_seq
@@ -566,10 +732,110 @@ class AgentRuntime:
         tracer: TraceWriter | None,
         start_step: int,
     ) -> RunResult:
-        tool_specs = self.tools.specs()
         run_started = time.perf_counter()
+        try:
+            return await self._execute_loop_inner(
+                state=state,
+                messages=messages,
+                tracer=tracer,
+                start_step=start_step,
+                run_started=run_started,
+            )
+        except asyncio.CancelledError:
+            return self._handle_interrupt(state, messages, tracer, run_started)
+
+    def _interrupted_results(
+        self,
+        run_id: str,
+        step: int,
+        tool_calls: tuple[ToolCall, ...],
+    ) -> list[ToolResult]:
+        """Results for a tool batch cut short: keep finished ones, mark the rest interrupted."""
+        completed = (
+            self.state_store.get_step_tool_results(run_id, step)
+            if self.state_store is not None
+            else {}
+        )
+        results: list[ToolResult] = []
+        for tc in tool_calls:
+            if tc.id in completed:
+                results.append(completed[tc.id].to_tool_result())
+            else:
+                results.append(
+                    ToolResult(
+                        call_id=tc.id,
+                        name=tc.name,
+                        output="[interrupted by user before this tool finished]",
+                        is_error=True,
+                        error_code="interrupted",
+                    )
+                )
+        return results
+
+    def _repair_dangling_tool_calls(self, state: ExecutionState, messages: list[Message]) -> int:
+        """Close an assistant tool_calls message that has no tool results after it.
+
+        OpenAI-compatible APIs reject a transcript where an assistant message with
+        tool_calls is not followed by a result for every call, so an interrupted batch
+        must be closed before the next request. Returns the number of calls marked interrupted.
+        """
+        if not messages or messages[-1].role != "assistant" or not messages[-1].tool_calls:
+            return 0
+        results = self._interrupted_results(state.run_id, state.step, messages[-1].tool_calls)
+        self._append_message(state.run_id, messages, Message(role="tool", tool_results=tuple(results)))
+        return sum(1 for r in results if r.error_code == "interrupted")
+
+    def _handle_interrupt(
+        self,
+        state: ExecutionState,
+        messages: list[Message],
+        tracer: TraceWriter | None,
+        run_started: float,
+    ) -> RunResult:
+        interrupted_calls = self._repair_dangling_tool_calls(state, messages)
+        state.status = "interrupted"
+        state.error = "Interrupted by user."
+        if self.state_store is not None:
+            self.state_store.save_run_state(state)
+        if tracer:
+            tracer.record(
+                "run_interrupted",
+                step=state.step,
+                interrupted_tool_calls=interrupted_calls,
+            )
+            tracer.record(
+                "run_end",
+                status="interrupted",
+                steps=state.step,
+                duration_ms=round((time.perf_counter() - run_started) * 1000, 1),
+                usage=state.usage.to_dict(),
+            )
+        return RunResult(
+            run_id=state.run_id,
+            status="interrupted",
+            final_output="",
+            steps=state.step,
+            usage=state.usage,
+            trace_path=state.trace_path,
+            error=state.error,
+            plan=state.plan,
+        )
+
+    async def _execute_loop_inner(
+        self,
+        *,
+        state: ExecutionState,
+        messages: list[Message],
+        tracer: TraceWriter | None,
+        start_step: int,
+        run_started: float,
+    ) -> RunResult:
+        tool_specs = self.tools.specs()
         budget_warned = False
-        budget_warn_step = max(2, int(state.max_steps * 0.75)) if state.max_steps >= 6 else None
+        # Budget is relative to this loop's span so multi-turn sessions, where
+        # max_steps keeps growing, still warn near the end of each turn.
+        span = state.max_steps - start_step + 1
+        budget_warn_step = (start_step - 1) + max(2, int(span * 0.75)) if span >= 6 else None
 
         for step in range(start_step, state.max_steps + 1):
             if self.context_manager is not None:
@@ -578,7 +844,7 @@ class AgentRuntime:
                     # Adopt the compacted view as the active in-memory window (hysteresis)
                     # so subsequent steps keep a stable prompt prefix for prompt caching,
                     # while full raw history remains durable in StateStore.
-                    messages = compacted_messages
+                    messages[:] = compacted_messages
                     if self.hooks is not None:
                         await self.hooks.run_on_compaction(step, compaction)
                     if tracer:

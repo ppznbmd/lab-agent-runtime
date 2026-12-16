@@ -50,6 +50,8 @@ def _serialize_message(msg: Message) -> str:
             for tr in msg.tool_results
         ],
     }
+    if msg.reasoning_content:
+        payload["reasoning_content"] = msg.reasoning_content
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -78,6 +80,7 @@ def _deserialize_message(raw_json: str) -> Message:
             )
             for tr in raw.get("tool_results", [])
         ),
+        reasoning_content=raw.get("reasoning_content", ""),
     )
 
 
@@ -399,10 +402,18 @@ class StateStore:
         ]
         return RunCheckpoint(state=state, messages=messages, tool_records=tool_records)
 
-    def list_runs(self, limit: int = 20) -> list[ExecutionState]:
-        rows = self._conn.execute(
-            "SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?", (limit,)
-        ).fetchall()
+    def list_runs(
+        self, limit: int = 20, *, workspace: str | None = None
+    ) -> list[ExecutionState]:
+        if workspace is None:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE workspace = ? ORDER BY updated_at DESC LIMIT ?",
+                (workspace, limit),
+            ).fetchall()
         return [
             ExecutionState(
                 run_id=r["run_id"],

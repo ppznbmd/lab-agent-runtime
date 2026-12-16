@@ -68,6 +68,26 @@ class ContextCompactionStats:
         }
 
 
+COMPACTION_SUMMARY_HEADER = "[Compacted execution history:"
+
+
+def _parse_summary_sections(text: str) -> dict[str, list[str]]:
+    """Parse a previous extractive summary back into its list sections."""
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("  - ") and current is not None:
+            sections.setdefault(current, []).append(line[4:])
+            continue
+        current = None
+        for header in ("Files modified:", "Files/paths inspected:"):
+            if line.startswith(header):
+                sections[header] = [p.strip() for p in line[len(header):].split(",") if p.strip()]
+        if line.endswith(":") and not line.startswith(" "):
+            current = line
+    return sections
+
+
 def _extractive_summary(dropped: Sequence[Message]) -> str:
     """Deterministic structured fallback summary preserving workspace state, commands, errors, and notes."""
     files_read: list[str] = []
@@ -75,6 +95,7 @@ def _extractive_summary(dropped: Sequence[Message]) -> str:
     commands_run: list[str] = []
     errors: list[str] = []
     assistant_notes: list[str] = []
+    user_requests: list[str] = []
 
     call_meta: dict[str, tuple[str, dict[str, Any]]] = {}
 
@@ -83,7 +104,21 @@ def _extractive_summary(dropped: Sequence[Message]) -> str:
             bucket.append(item)
 
     for msg in dropped:
-        if msg.role == "assistant":
+        if msg.role == "user":
+            text = msg.content.strip()
+            if text.startswith(COMPACTION_SUMMARY_HEADER):
+                # Re-compaction: carry forward what the earlier summary already kept,
+                # so user requests and touched files survive repeated compactions.
+                carried = _parse_summary_sections(text)
+                for req in carried.get("Earlier user requests:", []):
+                    _add_unique(user_requests, req)
+                for path in carried.get("Files modified:", []):
+                    _add_unique(files_modified, path)
+                for path in carried.get("Files/paths inspected:", []):
+                    _add_unique(files_read, path)
+            elif text:
+                _add_unique(user_requests, text.replace("\n", " ")[:300])
+        elif msg.role == "assistant":
             for tc in msg.tool_calls:
                 call_meta[tc.id] = (tc.name, tc.arguments)
                 path = tc.arguments.get("path")
@@ -109,9 +144,13 @@ def _extractive_summary(dropped: Sequence[Message]) -> str:
                     commands_run.append(f"`{cmd}` -> {first_line} [{tr.call_id}]")
 
     lines = [
-        f"[Compacted execution history: {len(dropped)} earlier messages summarized]",
+        f"{COMPACTION_SUMMARY_HEADER} {len(dropped)} earlier messages summarized]",
         "Use `history_search` or `history_get_tool_result` if you need exact earlier tool output.",
     ]
+    if user_requests:
+        lines.append("Earlier user requests:")
+        for req in user_requests[-10:]:
+            lines.append(f"  - {req}")
     if files_modified:
         lines.append("Files modified: " + ", ".join(files_modified[:15]))
     if files_read:
@@ -236,10 +275,13 @@ class ContextManager:
     async def prepare(
         self,
         messages: Sequence[Message],
+        *,
+        force: bool = False,
     ) -> tuple[list[Message], ContextCompactionStats | None]:
+        """Compact `messages` when over budget; `force=True` compacts regardless of budget."""
         original_list = list(messages)
         original_tokens = self.estimate_prompt_tokens(original_list)
-        if original_tokens <= self.budget.max_tokens:
+        if not force and original_tokens <= self.budget.max_tokens:
             return original_list, None
 
         prefix_len = self._pinned_prefix_len(original_list)
@@ -257,7 +299,11 @@ class ContextManager:
             after_prune_tokens = max(0, original_tokens - saved)
         else:
             after_prune_tokens = original_tokens
-        if after_prune_tokens <= self.budget.max_tokens or tail_start <= prefix_len:
+        if (
+            not force and after_prune_tokens <= self.budget.max_tokens
+        ) or tail_start <= prefix_len:
+            if force and pruned_count == 0:
+                return original_list, None
             self._last_prompt_tokens = None
             return working, ContextCompactionStats(
                 original_messages=len(original_list),
