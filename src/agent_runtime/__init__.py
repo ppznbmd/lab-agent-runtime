@@ -16,6 +16,7 @@ from .docker_sandbox import (
 )
 from .evals import EvalReport, EvalRunner, EvalTask, TrialOutcome, builtin_eval_tasks
 from .faulty_api import FaultConfig, OrdersFaultyServer, register_orders_api_tools
+from .hooks import RuntimeHooks
 from .loop import AgentRuntime
 from .memory_tools import register_memory_tools
 from .multi_agent import (
@@ -113,6 +114,7 @@ __all__ = [
     "RetryPolicy",
     "RunCheckpoint",
     "RunResult",
+    "RuntimeHooks",
     "SandboxPathError",
     "SandboxTools",
     "StateStore",

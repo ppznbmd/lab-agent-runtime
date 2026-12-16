@@ -43,6 +43,11 @@ def _add_provider_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional reasoning effort level when thinking is enabled.",
     )
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="Use SSE streaming for LLM responses (reduces idle read timeouts with thinking models).",
+    )
 
 
 def _provider_from_args(args: argparse.Namespace):
@@ -54,6 +59,7 @@ def _provider_from_args(args: argparse.Namespace):
         api_key_env=args.api_key_env,
         thinking=thinking,
         reasoning_effort=args.reasoning_effort,
+        stream=bool(getattr(args, "stream", False)),
     )
 
 
@@ -122,6 +128,12 @@ def _build_parser() -> argparse.ArgumentParser:
     tb_p.add_argument("--tasks-dir", default="tasks", help="Directory containing Terminal-Bench tasks.")
     tb_p.add_argument("--tasks", nargs="*", default=None, help="Subset of task names to run.")
     tb_p.add_argument("--trials", type=int, default=1, help="Number of trials per task.")
+    tb_p.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Maximum number of task/trial containers to run concurrently.",
+    )
     tb_p.add_argument("--max-steps", type=int, default=None, help="Override max_steps for all tasks.")
     tb_p.add_argument("--context-budget", type=int, default=None, help="Optional token budget for context compaction.")
     tb_p.add_argument(
@@ -169,9 +181,10 @@ def _print_trace_event(ev: dict, *, compact_args: bool = False) -> None:
         args_str = str(ev["arguments"])
         if compact_args and len(args_str) > 120:
             args_str = args_str[:117] + "..."
+        par_tag = " [parallel]" if ev.get("parallel") else ""
         print(
             f"         tool {ev['name']}({args_str}) -> {status} "
-            f"({ev['duration_ms']}ms, {ev['output_chars']} chars)",
+            f"({ev['duration_ms']}ms, {ev['output_chars']} chars){par_tag}",
             flush=True,
         )
     elif kind == "tool_reused":
@@ -317,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
             max_steps_override=args.max_steps,
             context_manager=ctx_mgr,
             on_trace_event=live_cb,
+            max_concurrency=args.concurrency,
         )
         report = asyncio.run(
             runner.run(

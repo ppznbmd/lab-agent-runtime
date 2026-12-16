@@ -69,27 +69,65 @@ class ContextCompactionStats:
 
 
 def _extractive_summary(dropped: Sequence[Message]) -> str:
-    """Deterministic fallback summary preserving tool actions, errors, and assistant notes."""
+    """Deterministic structured fallback summary preserving workspace state, commands, errors, and notes."""
+    files_read: list[str] = []
+    files_modified: list[str] = []
+    commands_run: list[str] = []
+    errors: list[str] = []
+    assistant_notes: list[str] = []
+
+    call_meta: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def _add_unique(bucket: list[str], item: str) -> None:
+        if item and item not in bucket:
+            bucket.append(item)
+
+    for msg in dropped:
+        if msg.role == "assistant":
+            for tc in msg.tool_calls:
+                call_meta[tc.id] = (tc.name, tc.arguments)
+                path = tc.arguments.get("path")
+                if tc.name in ("read_file", "grep", "find_files", "list_dir") and isinstance(path, str):
+                    _add_unique(files_read, path)
+                elif tc.name in ("edit_file", "write_file") and isinstance(path, str):
+                    _add_unique(files_modified, path)
+            if msg.content:
+                snippet = msg.content.strip().replace("\n", " ")[:180]
+                if snippet:
+                    assistant_notes.append(snippet)
+        elif msg.role == "tool":
+            for tr in msg.tool_results:
+                tool_name, args = call_meta.get(tr.call_id, (tr.name, {}))
+                preview = tr.output.strip().replace("\n", " ")[:140]
+                if tr.is_error:
+                    errors.append(
+                        f"{tool_name} [{tr.call_id}] ({tr.error_code or 'error'}): {preview}"
+                    )
+                elif tool_name == "run_command":
+                    cmd = str(args.get("command", "")).strip().replace("\n", " ")[:80]
+                    first_line = tr.output.splitlines()[0].strip() if tr.output else "ok"
+                    commands_run.append(f"`{cmd}` -> {first_line} [{tr.call_id}]")
+
     lines = [
         f"[Compacted execution history: {len(dropped)} earlier messages summarized]",
         "Use `history_search` or `history_get_tool_result` if you need exact earlier tool output.",
     ]
-    for msg in dropped:
-        if msg.role == "assistant":
-            if msg.tool_calls:
-                calls = ", ".join(f"{tc.name}(id={tc.id})" for tc in msg.tool_calls)
-                lines.append(f"- Assistant called: {calls}")
-            if msg.content:
-                snippet = msg.content.strip().replace("\n", " ")[:180]
-                lines.append(f"- Assistant note: {snippet}")
-        elif msg.role == "tool":
-            for tr in msg.tool_results:
-                status = f"ERR:{tr.error_code}" if tr.is_error else "ok"
-                preview = tr.output.strip().replace("\n", " ")[:120]
-                lines.append(f"- Tool {tr.name} [{tr.call_id}] -> {status}: {preview}")
-        elif msg.role == "user" and msg.content:
-            snippet = msg.content.strip().replace("\n", " ")[:180]
-            lines.append(f"- User: {snippet}")
+    if files_modified:
+        lines.append("Files modified: " + ", ".join(files_modified[:15]))
+    if files_read:
+        lines.append("Files/paths inspected: " + ", ".join(files_read[:15]))
+    if commands_run:
+        lines.append("Commands run:")
+        for item in commands_run[-8:]:
+            lines.append(f"  - {item}")
+    if errors:
+        lines.append("Errors encountered:")
+        for err in errors[-6:]:
+            lines.append(f"  - {err}")
+    if assistant_notes:
+        lines.append("Earlier assistant notes:")
+        for note in assistant_notes[-5:]:
+            lines.append(f"  - {note}")
     return "\n".join(lines)
 
 
@@ -104,6 +142,37 @@ class ContextManager:
     ):
         self.budget = budget or ContextBudget()
         self.summarizer = summarizer
+        self._last_prompt_tokens: int | None = None
+        self._last_msg_count: int = 0
+        self._prompt_overhead: int = 0
+
+    def reset_calibration(self) -> None:
+        self._last_prompt_tokens = None
+        self._last_msg_count = 0
+        self._prompt_overhead = 0
+
+    def observe_prompt_usage(
+        self,
+        messages: Sequence[Message],
+        actual_prompt_tokens: int,
+    ) -> None:
+        """Calibrate future token estimates using provider-reported prompt_tokens."""
+        if actual_prompt_tokens <= 0 or not messages:
+            return
+        local_est = estimate_messages_tokens(messages)
+        self._prompt_overhead = max(0, actual_prompt_tokens - local_est)
+        self._last_prompt_tokens = actual_prompt_tokens
+        self._last_msg_count = len(messages)
+
+    def estimate_prompt_tokens(self, messages: Sequence[Message]) -> int:
+        """Estimate prompt tokens, anchored to the last real provider usage when available."""
+        if (
+            self._last_prompt_tokens is not None
+            and 0 < self._last_msg_count <= len(messages)
+        ):
+            delta = estimate_messages_tokens(messages[self._last_msg_count :])
+            return self._last_prompt_tokens + delta
+        return estimate_messages_tokens(messages) + self._prompt_overhead
 
     def _pinned_prefix_len(self, messages: Sequence[Message]) -> int:
         idx = 0
@@ -169,7 +238,7 @@ class ContextManager:
         messages: Sequence[Message],
     ) -> tuple[list[Message], ContextCompactionStats | None]:
         original_list = list(messages)
-        original_tokens = estimate_messages_tokens(original_list)
+        original_tokens = self.estimate_prompt_tokens(original_list)
         if original_tokens <= self.budget.max_tokens:
             return original_list, None
 
@@ -180,8 +249,16 @@ class ContextManager:
         working, pruned_count = self._prune_old_tool_outputs(
             original_list, prefix_len, tail_start
         )
-        after_prune_tokens = estimate_messages_tokens(working)
+        if pruned_count > 0:
+            saved = max(
+                0,
+                estimate_messages_tokens(original_list) - estimate_messages_tokens(working),
+            )
+            after_prune_tokens = max(0, original_tokens - saved)
+        else:
+            after_prune_tokens = original_tokens
         if after_prune_tokens <= self.budget.max_tokens or tail_start <= prefix_len:
+            self._last_prompt_tokens = None
             return working, ContextCompactionStats(
                 original_messages=len(original_list),
                 resulting_messages=len(working),
@@ -209,7 +286,8 @@ class ContextManager:
         else:
             compacted = working[:prefix_len] + working[tail_start:]
 
-        resulting_tokens = estimate_messages_tokens(compacted)
+        self._last_prompt_tokens = None
+        resulting_tokens = estimate_messages_tokens(compacted) + self._prompt_overhead
         return compacted, ContextCompactionStats(
             original_messages=len(original_list),
             resulting_messages=len(compacted),

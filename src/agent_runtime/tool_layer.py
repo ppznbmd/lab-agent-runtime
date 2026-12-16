@@ -102,9 +102,18 @@ def _truncate_output(output: str, max_chars: int) -> str:
     if len(output) <= max_chars:
         return output
     omitted = len(output) - max_chars
+    if max_chars < 40:
+        return (
+            f"{output[:max_chars]}\n"
+            f"[output truncated: omitted {omitted} of {len(output)} chars]"
+        )
+    # Keep 40% head and 60% tail so stack traces, pytest summaries, and final errors survive.
+    head_chars = max(1, int(max_chars * 0.4))
+    tail_chars = max(1, max_chars - head_chars)
     return (
-        f"{output[:max_chars]}\n"
-        f"[output truncated: omitted {omitted} of {len(output)} chars]"
+        f"{output[:head_chars]}\n"
+        f"... [output truncated: omitted {omitted} of {len(output)} chars] ...\n"
+        f"{output[-tail_chars:]}"
     )
 
 

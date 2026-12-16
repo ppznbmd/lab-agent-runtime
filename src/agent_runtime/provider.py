@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass
@@ -151,8 +152,46 @@ def _parse_usage(raw: dict[str, Any] | None) -> Usage:
     )
 
 
+def _parse_tool_call(call_id: str, name: str, raw_args: Any) -> ToolCall:
+    if raw_args is None or raw_args == "":
+        raw_args_str = "{}"
+        args: dict[str, Any] = {}
+        parse_error: str | None = None
+    elif isinstance(raw_args, str):
+        raw_args_str = raw_args
+        try:
+            decoded = json.loads(raw_args)
+            if isinstance(decoded, dict):
+                args = decoded
+                parse_error = None
+            else:
+                args = {}
+                parse_error = (
+                    f"Expected JSON object for arguments, got {type(decoded).__name__}."
+                )
+        except json.JSONDecodeError as exc:
+            args = {}
+            parse_error = f"Malformed JSON arguments: {exc}"
+    elif isinstance(raw_args, dict):
+        raw_args_str = json.dumps(raw_args, ensure_ascii=False)
+        args = dict(raw_args)
+        parse_error = None
+    else:
+        raw_args_str = str(raw_args)
+        args = {}
+        parse_error = f"Unexpected arguments type: {type(raw_args).__name__}."
+
+    return ToolCall(
+        id=call_id,
+        name=name,
+        arguments=args,
+        raw_arguments=raw_args_str,
+        parse_error=parse_error,
+    )
+
+
 class OpenAICompatibleProvider:
-    """Adapter for any OpenAI-compatible Chat Completions endpoint."""
+    """Adapter for any OpenAI-compatible Chat Completions endpoint with connection pooling and SSE streaming."""
 
     def __init__(
         self,
@@ -165,6 +204,9 @@ class OpenAICompatibleProvider:
         temperature: float | None = 0.0,
         thinking: bool | None = None,
         reasoning_effort: str | None = None,
+        stream: bool = False,
+        on_delta: Callable[[str, str], None] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ):
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -174,6 +216,125 @@ class OpenAICompatibleProvider:
         self.temperature = temperature
         self.thinking = thinking
         self.reasoning_effort = reasoning_effort
+        self.stream = stream
+        self.on_delta = on_delta
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop_id: int | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop_id = id(asyncio.get_running_loop())
+        if (
+            self._client is None
+            or self._client.is_closed
+            or self._client_loop_id != loop_id
+        ):
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                transport=self._transport,
+            )
+            self._client_loop_id = loop_id
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop_id = None
+
+    async def __aenter__(self) -> OpenAICompatibleProvider:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.aclose()
+
+    async def _complete_streaming(
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> ModelResponse:
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+        stream_payload["stream_options"] = {"include_usage": True}
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_call_acc: dict[int, dict[str, str]] = {}
+        finish_reason = ""
+        model_name = self.model
+        usage = Usage()
+
+        async with client.stream(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            headers=headers,
+            json=stream_payload,
+        ) as resp:
+            resp.raise_for_status()
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+
+                if chunk.get("model"):
+                    model_name = chunk["model"]
+                if chunk.get("usage"):
+                    usage = _parse_usage(chunk["usage"])
+
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+
+                delta = choice.get("delta") or {}
+                reasoning_chunk = delta.get("reasoning_content")
+                if reasoning_chunk:
+                    reasoning_parts.append(reasoning_chunk)
+                    if self.on_delta is not None:
+                        self.on_delta("reasoning", reasoning_chunk)
+
+                content_chunk = delta.get("content")
+                if content_chunk:
+                    content_parts.append(content_chunk)
+                    if self.on_delta is not None:
+                        self.on_delta("content", content_chunk)
+
+                for tc_delta in delta.get("tool_calls") or []:
+                    idx = int(tc_delta.get("index", 0))
+                    entry = tool_call_acc.setdefault(
+                        idx, {"id": "", "name": "", "arguments": ""}
+                    )
+                    if tc_delta.get("id"):
+                        entry["id"] = tc_delta["id"]
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        entry["arguments"] += fn["arguments"]
+
+        parsed_calls = [
+            _parse_tool_call(entry["id"], entry["name"], entry["arguments"])
+            for _, entry in sorted(tool_call_acc.items())
+        ]
+        return ModelResponse(
+            content="".join(content_parts),
+            tool_calls=tuple(parsed_calls),
+            usage=usage,
+            finish_reason=finish_reason,
+            model=model_name,
+            reasoning_content="".join(reasoning_parts),
+        )
 
     async def complete(
         self,
@@ -197,58 +358,28 @@ class OpenAICompatibleProvider:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                f"{self.base_url}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            body = resp.json()
+        client = self._get_client()
+        if self.stream:
+            return await self._complete_streaming(client, headers, payload)
+
+        resp = await client.post(
+            f"{self.base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        resp.raise_for_status()
+        body = resp.json()
 
         choice = body["choices"][0]
         msg = choice["message"]
-        parsed_calls: list[ToolCall] = []
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            raw_args = fn.get("arguments")
-            if raw_args is None or raw_args == "":
-                raw_args_str = "{}"
-                args: dict[str, Any] = {}
-                parse_error: str | None = None
-            elif isinstance(raw_args, str):
-                raw_args_str = raw_args
-                try:
-                    decoded = json.loads(raw_args)
-                    if isinstance(decoded, dict):
-                        args = decoded
-                        parse_error = None
-                    else:
-                        args = {}
-                        parse_error = (
-                            f"Expected JSON object for arguments, got {type(decoded).__name__}."
-                        )
-                except json.JSONDecodeError as exc:
-                    args = {}
-                    parse_error = f"Malformed JSON arguments: {exc}"
-            elif isinstance(raw_args, dict):
-                raw_args_str = json.dumps(raw_args, ensure_ascii=False)
-                args = dict(raw_args)
-                parse_error = None
-            else:
-                raw_args_str = str(raw_args)
-                args = {}
-                parse_error = f"Unexpected arguments type: {type(raw_args).__name__}."
-
-            parsed_calls.append(
-                ToolCall(
-                    id=tc.get("id", ""),
-                    name=fn.get("name", ""),
-                    arguments=args,
-                    raw_arguments=raw_args_str,
-                    parse_error=parse_error,
-                )
+        parsed_calls = [
+            _parse_tool_call(
+                tc.get("id", ""),
+                (tc.get("function") or {}).get("name", ""),
+                (tc.get("function") or {}).get("arguments"),
             )
+            for tc in (msg.get("tool_calls") or [])
+        ]
 
         return ModelResponse(
             content=msg.get("content") or "",
@@ -270,6 +401,8 @@ def create_provider(
     timeout: float = 120.0,
     thinking: bool | None = None,
     reasoning_effort: str | None = None,
+    stream: bool = False,
+    on_delta: Callable[[str, str], None] | None = None,
 ) -> OpenAICompatibleProvider:
     preset = PROVIDER_PRESETS.get(provider_name)
     resolved_base_url = base_url or (preset.base_url if preset else None)
@@ -296,6 +429,8 @@ def create_provider(
         timeout=timeout,
         thinking=thinking,
         reasoning_effort=reasoning_effort,
+        stream=stream,
+        on_delta=on_delta,
     )
 
 

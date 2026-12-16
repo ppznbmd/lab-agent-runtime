@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -10,7 +11,18 @@ from pathlib import Path
 from typing import Any
 
 from .tool_layer import ToolDefinition, ToolPermission, ToolPolicy, ToolRegistry
-from .tools import EditFileArgs, ListDirArgs, ReadFileArgs, RunCommandArgs, WriteFileArgs
+from .tools import (
+    DEFAULT_IGNORED_DIRS,
+    EditFileArgs,
+    FindFilesArgs,
+    GrepArgs,
+    ListDirArgs,
+    ReadFileArgs,
+    RunCommandArgs,
+    WriteFileArgs,
+    apply_edit,
+    format_file_slice,
+)
 
 
 @dataclass(frozen=True)
@@ -199,9 +211,37 @@ class DockerSandboxTools(ToolRegistry):
         self.register(
             ToolDefinition(
                 name="read_file",
-                description="Read the UTF-8 contents of a file inside the container workspace.",
+                description=(
+                    "Read a UTF-8 file inside the container workspace with optional line "
+                    "pagination (offset/limit) and line numbers."
+                ),
                 args_schema=ReadFileArgs,
                 handler=self._read_file,
+                permission=ToolPermission.READ,
+                timeout=cfg.io_timeout,
+                max_output_chars=cfg.max_output_chars,
+            )
+        )
+        self.register(
+            ToolDefinition(
+                name="grep",
+                description=(
+                    "Search files in the container workspace for a regex or literal pattern "
+                    "and return `path:line: content` matches."
+                ),
+                args_schema=GrepArgs,
+                handler=self._grep,
+                permission=ToolPermission.READ,
+                timeout=cfg.io_timeout,
+                max_output_chars=cfg.max_output_chars,
+            )
+        )
+        self.register(
+            ToolDefinition(
+                name="find_files",
+                description="Find files in the container workspace matching a filename glob pattern.",
+                args_schema=FindFilesArgs,
+                handler=self._find_files,
                 permission=ToolPermission.READ,
                 timeout=cfg.io_timeout,
                 max_output_chars=cfg.max_output_chars,
@@ -221,7 +261,10 @@ class DockerSandboxTools(ToolRegistry):
         self.register(
             ToolDefinition(
                 name="edit_file",
-                description="Replace an exact text block inside an existing file without rewriting the whole file.",
+                description=(
+                    "Replace an exact text block inside an existing file without rewriting "
+                    "the whole file. Returns a compact diff on success."
+                ),
                 args_schema=EditFileArgs,
                 handler=self._edit_file,
                 permission=ToolPermission.WRITE,
@@ -250,14 +293,153 @@ class DockerSandboxTools(ToolRegistry):
             raise FileNotFoundError(err.strip() or f"Cannot list '{args.path}'")
         return out.strip() or "(empty directory)"
 
-    async def _read_file(self, args: ReadFileArgs) -> str:
-        quoted = shlex.quote(args.path)
+    async def _read_raw_file(self, path: str) -> str:
+        quoted = shlex.quote(path)
         rc, out, err = await self.sandbox.exec_shell(
             f"cat -- {quoted}", timeout=self.sandbox.config.io_timeout
         )
         if rc != 0:
-            raise FileNotFoundError(err.strip() or f"Cannot read '{args.path}'")
+            raise FileNotFoundError(err.strip() or f"Cannot read '{path}'")
         return out
+
+    async def _read_file(self, args: ReadFileArgs) -> str:
+        raw = await self._read_raw_file(args.path)
+        return format_file_slice(
+            raw,
+            offset=args.offset,
+            limit=args.limit,
+            line_numbers=args.line_numbers,
+        )
+
+    async def _grep(self, args: GrepArgs) -> str:
+        script = (
+            "import fnmatch, json, os, re, sys\n"
+            "from pathlib import Path\n"
+            "cfg = json.loads(sys.stdin.read())\n"
+            "root = Path(cfg['path'])\n"
+            "if not root.exists():\n"
+            "    sys.stderr.write(f\"Path does not exist: {cfg['path']}\\n\")\n"
+            "    sys.exit(2)\n"
+            "flags = re.IGNORECASE if cfg['ignore_case'] else 0\n"
+            "pat = re.escape(cfg['pattern']) if cfg['literal'] else cfg['pattern']\n"
+            "try:\n"
+            "    rx = re.compile(pat, flags)\n"
+            "except re.error as exc:\n"
+            "    sys.stderr.write(f\"Invalid regex pattern: {exc}\\n\")\n"
+            "    sys.exit(3)\n"
+            "ignored = set(cfg['ignored'])\n"
+            "files = [root] if root.is_file() else []\n"
+            "if root.is_dir():\n"
+            "    for dp, dns, fns in os.walk(root):\n"
+            "        dns[:] = sorted(d for d in dns if d not in ignored)\n"
+            "        for fn in sorted(fns):\n"
+            "            files.append(Path(dp) / fn)\n"
+            "matches = []\n"
+            "truncated = False\n"
+            "for fp in files:\n"
+            "    if cfg['glob'] and not fnmatch.fnmatch(fp.name, cfg['glob']):\n"
+            "        continue\n"
+            "    try:\n"
+            "        raw = fp.read_bytes()\n"
+            "    except OSError:\n"
+            "        continue\n"
+            "    if b'\\x00' in raw[:8192]:\n"
+            "        continue\n"
+            "    text = raw.decode('utf-8', errors='replace')\n"
+            "    rel = fp.as_posix().lstrip('./') if fp.as_posix().startswith('./') else fp.as_posix()\n"
+            "    for ln_no, line in enumerate(text.splitlines(), 1):\n"
+            "        if rx.search(line):\n"
+            "            matches.append(f'{rel}:{ln_no}: {line}')\n"
+            "            if len(matches) >= cfg['max_matches']:\n"
+            "                truncated = True\n"
+            "                break\n"
+            "    if truncated:\n"
+            "        break\n"
+            "if not matches:\n"
+            "    print(f\"No matches found for '{cfg['pattern']}'.\")\n"
+            "else:\n"
+            "    if truncated:\n"
+            "        matches.append(f\"[truncated at {cfg['max_matches']} matches; narrow path, glob, or pattern]\")\n"
+            "    print('\\n'.join(matches))\n"
+        )
+        payload = json.dumps(
+            {
+                "pattern": args.pattern,
+                "path": args.path,
+                "glob": args.glob,
+                "ignore_case": args.ignore_case,
+                "literal": args.literal,
+                "max_matches": args.max_matches,
+                "ignored": sorted(DEFAULT_IGNORED_DIRS),
+            }
+        ).encode("utf-8")
+        rc, out, err = await self.sandbox.exec_shell(
+            f"python3 -c {shlex.quote(script)}",
+            stdin_bytes=payload,
+            timeout=self.sandbox.config.io_timeout,
+        )
+        if rc == 2:
+            raise FileNotFoundError(err.strip() or f"Path does not exist: {args.path}")
+        if rc == 3:
+            raise ValueError(err.strip() or f"Invalid regex pattern: {args.pattern}")
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"grep failed with exit code {rc}")
+        return out.rstrip("\n")
+
+    async def _find_files(self, args: FindFilesArgs) -> str:
+        script = (
+            "import fnmatch, json, os, sys\n"
+            "from pathlib import Path\n"
+            "cfg = json.loads(sys.stdin.read())\n"
+            "root = Path(cfg['path'])\n"
+            "if not root.exists():\n"
+            "    sys.stderr.write(f\"Directory does not exist: {cfg['path']}\\n\")\n"
+            "    sys.exit(2)\n"
+            "if not root.is_dir():\n"
+            "    sys.stderr.write(f\"Path is not a directory: {cfg['path']}\\n\")\n"
+            "    sys.exit(3)\n"
+            "ignored = set(cfg['ignored'])\n"
+            "found = []\n"
+            "truncated = False\n"
+            "for dp, dns, fns in os.walk(root):\n"
+            "    dns[:] = sorted(d for d in dns if d not in ignored)\n"
+            "    for fn in sorted(fns):\n"
+            "        fp = Path(dp) / fn\n"
+            "        rel = fp.as_posix().lstrip('./') if fp.as_posix().startswith('./') else fp.as_posix()\n"
+            "        if fnmatch.fnmatch(fn, cfg['pattern']) or fnmatch.fnmatch(rel, cfg['pattern']):\n"
+            "            found.append(rel)\n"
+            "            if len(found) >= cfg['max_results']:\n"
+            "                truncated = True\n"
+            "                break\n"
+            "    if truncated:\n"
+            "        break\n"
+            "if not found:\n"
+            "    print(f\"No files matched pattern '{cfg['pattern']}'.\")\n"
+            "else:\n"
+            "    if truncated:\n"
+            "        found.append(f\"[truncated at {cfg['max_results']} files; narrow path or pattern]\")\n"
+            "    print('\\n'.join(found))\n"
+        )
+        payload = json.dumps(
+            {
+                "path": args.path,
+                "pattern": args.pattern,
+                "max_results": args.max_results,
+                "ignored": sorted(DEFAULT_IGNORED_DIRS),
+            }
+        ).encode("utf-8")
+        rc, out, err = await self.sandbox.exec_shell(
+            f"python3 -c {shlex.quote(script)}",
+            stdin_bytes=payload,
+            timeout=self.sandbox.config.io_timeout,
+        )
+        if rc == 2:
+            raise FileNotFoundError(err.strip() or f"Directory does not exist: {args.path}")
+        if rc == 3:
+            raise NotADirectoryError(err.strip() or f"Path is not a directory: {args.path}")
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"find_files failed with exit code {rc}")
+        return out.rstrip("\n")
 
     async def _write_file(self, args: WriteFileArgs) -> str:
         quoted = shlex.quote(args.path)
@@ -271,23 +453,16 @@ class DockerSandboxTools(ToolRegistry):
         return f"Wrote {len(args.content)} characters to {args.path}"
 
     async def _edit_file(self, args: EditFileArgs) -> str:
-        original = await self._read_file(ReadFileArgs(path=args.path))
-        count = original.count(args.target)
-        if count == 0:
-            raise ValueError(f"Target block not found in {args.path}.")
-        if count > 1 and not args.replace_all:
-            raise ValueError(
-                f"Target block matched {count} times in {args.path}. "
-                "Provide more surrounding context or set replace_all=true."
-            )
-        updated = (
-            original.replace(args.target, args.replacement)
-            if args.replace_all
-            else original.replace(args.target, args.replacement, 1)
+        original = await self._read_raw_file(args.path)
+        updated, summary = apply_edit(
+            args.path,
+            original,
+            args.target,
+            args.replacement,
+            replace_all=args.replace_all,
         )
         await self._write_file(WriteFileArgs(path=args.path, content=updated))
-        replaced = count if args.replace_all else 1
-        return f"Edited {args.path} ({replaced} replacement(s), {len(updated)} chars total)."
+        return summary
 
     async def _run_command(self, args: RunCommandArgs) -> str:
         rc, out, err = await self.sandbox.exec_shell(

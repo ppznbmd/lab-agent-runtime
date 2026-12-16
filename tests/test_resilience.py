@@ -349,3 +349,68 @@ async def test_timeout_after_commit_duplicates_without_idempotency_key_and_is_sa
 
         events = [json.loads(line) for line in Path(res_safe.trace_path).read_text().splitlines()]
         assert len([e for e in events if e["event"] == "tool_retry"]) == 1
+
+
+async def test_loop_detector_catches_oscillating_ab_cycle(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    trace_dir = tmp_path / "traces"
+
+    step_calls = [
+        ToolCall(id="c1", name="list_dir", arguments={"path": "."}),
+        ToolCall(id="c2", name="read_file", arguments={"path": "a.py"}),
+        ToolCall(id="c3", name="list_dir", arguments={"path": "."}),
+        ToolCall(id="c4", name="read_file", arguments={"path": "a.py"}),
+        ToolCall(id="c5", name="list_dir", arguments={"path": "."}),
+        ToolCall(id="c6", name="read_file", arguments={"path": "a.py"}),
+    ]
+    provider = FakeProvider(
+        [ModelResponse(tool_calls=(tc,), finish_reason="tool_calls") for tc in step_calls]
+    )
+
+    runtime = AgentRuntime(
+        provider,
+        SandboxTools(tmp_path),
+        max_steps=10,
+        trace_dir=trace_dir,
+        loop_detector=LoopDetector(
+            max_identical_calls=5,
+            warn_at=4,
+            max_cycle_repeats=3,
+            cycle_warn_at=2,
+        ),
+    )
+    result = await runtime.run("Oscillating agent", run_id="osc-loop")
+
+    assert result.status == "loop_detected"
+    assert "oscillating" in (result.error or "").lower()
+    events = [json.loads(line) for line in Path(result.trace_path).read_text().splitlines()]
+    assert any(e["event"] == "loop_warning" and "oscillation" in e["reason"].lower() for e in events)
+    assert any(e["event"] == "loop_detected" for e in events)
+
+
+def test_retry_policy_honors_retry_after_and_applies_jitter() -> None:
+    import httpx
+
+    policy = RetryPolicy(
+        max_attempts=3,
+        initial_delay=1.0,
+        backoff_factor=2.0,
+        max_delay=10.0,
+        jitter_ratio=0.25,
+        max_retry_after=5.0,
+    )
+
+    # Jitter stays within [0.75 * base, 1.25 * base] for attempt 2 (base = 2.0s).
+    samples = [policy.delay_for(2) for _ in range(50)]
+    assert all(1.5 <= s <= 2.5 for s in samples)
+    assert len(set(samples)) > 1
+
+    # Retry-After header overrides exponential backoff and is clamped by max_retry_after.
+    req = httpx.Request("POST", "https://api.example.test/v1/chat/completions")
+    resp_short = httpx.Response(429, headers={"Retry-After": "1.5"}, request=req)
+    exc_short = httpx.HTTPStatusError("rate limited", request=req, response=resp_short)
+    assert policy.delay_for(1, exc=exc_short) == 1.5
+
+    resp_long = httpx.Response(429, headers={"Retry-After": "120"}, request=req)
+    exc_long = httpx.HTTPStatusError("rate limited", request=req, response=resp_long)
+    assert policy.delay_for(1, exc=exc_long) == 5.0

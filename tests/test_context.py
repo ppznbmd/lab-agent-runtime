@@ -182,3 +182,72 @@ async def test_selective_history_retrieval_recovers_pruned_detail(tmp_path: Path
         assert any(e["event"] == "context_compacted" for e in events)
     finally:
         store.close()
+
+
+async def test_context_manager_calibrates_from_real_provider_prompt_tokens() -> None:
+    mgr = ContextManager(ContextBudget(max_tokens=500, keep_recent_messages=2))
+    msgs = [
+        Message(role="system", content="System."),
+        Message(role="user", content="Goal."),
+        Message(role="assistant", tool_calls=(ToolCall(id="c1", name="read_file", arguments={"path": "a.py"}),)),
+        Message(role="tool", tool_results=(ToolResult(call_id="c1", name="read_file", output="short"),)),
+    ]
+    # Uncalibrated local estimate is tiny (< 50 tokens), so no compaction.
+    _, stats_before = await mgr.prepare(msgs)
+    assert stats_before is None
+
+    # Provider reports actual prompt_tokens=600 (e.g. heavy tool schemas or dense tokens).
+    mgr.observe_prompt_usage(msgs, actual_prompt_tokens=600)
+    msgs_next = msgs + [
+        Message(role="assistant", tool_calls=(ToolCall(id="c2", name="read_file", arguments={"path": "b.py"}),)),
+        Message(role="tool", tool_results=(ToolResult(call_id="c2", name="read_file", output="next"),)),
+    ]
+    assert mgr.estimate_prompt_tokens(msgs_next) > 600
+    compacted, stats_after = await mgr.prepare(msgs_next)
+    assert stats_after is not None
+    assert stats_after.original_tokens > 600
+    assert stats_after.summarized_messages > 0
+    _assert_no_orphan_tool_messages(compacted)
+
+
+async def test_structured_extractive_summary_preserves_files_commands_and_errors() -> None:
+    msgs = [
+        Message(role="system", content="System."),
+        Message(role="user", content="Fix the bug."),
+        Message(
+            role="assistant",
+            content="Inspecting app.py and running tests.",
+            tool_calls=(
+                ToolCall(id="c1", name="read_file", arguments={"path": "app.py"}),
+                ToolCall(id="c2", name="edit_file", arguments={"path": "app.py", "target": "a", "replacement": "b"}),
+                ToolCall(id="c3", name="run_command", arguments={"command": "pytest -q"}),
+            ),
+        ),
+        Message(
+            role="tool",
+            tool_results=(
+                ToolResult(call_id="c1", name="read_file", output="x" * 600),
+                ToolResult(call_id="c2", name="edit_file", output="Edited app.py"),
+                ToolResult(
+                    call_id="c3",
+                    name="run_command",
+                    output="exit_code: 1\nFAILED test_app.py",
+                    is_error=True,
+                    error_code="execution_error",
+                ),
+            ),
+        ),
+        Message(role="assistant", tool_calls=(ToolCall(id="c4", name="read_file", arguments={"path": "recent.py"}),)),
+        Message(role="tool", tool_results=(ToolResult(call_id="c4", name="read_file", output="recent"),)),
+    ]
+    mgr = ContextManager(ContextBudget(max_tokens=120, keep_recent_messages=2, prune_tool_output_chars=40))
+    compacted, stats = await mgr.prepare(msgs)
+    assert stats is not None
+    assert stats.summarized_messages > 0
+    summary_msg = compacted[2].content
+    assert "Files modified: app.py" in summary_msg
+    assert "Files/paths inspected: app.py" in summary_msg
+    assert "Errors encountered:" in summary_msg
+    assert "FAILED test_app.py" in summary_msg
+    assert "Inspecting app.py and running tests." in summary_msg
+    _assert_no_orphan_tool_messages(compacted)

@@ -8,6 +8,7 @@ Supports both:
 
 from __future__ import annotations
 
+import asyncio
 import math
 import tempfile
 import tomllib
@@ -19,6 +20,7 @@ from typing import Any, Callable, Sequence
 from .context import ContextManager
 from .docker_sandbox import DockerSandbox, DockerSandboxConfig, DockerSandboxTools, build_docker_image
 from .evals import EvalReport, TrialOutcome
+from .hooks import RuntimeHooks
 from .loop import AgentRuntime
 from .observability import TraceSummary, analyze_trace
 from .planner import PlanningMode
@@ -268,6 +270,8 @@ class TerminalBenchRunner:
         loop_warn_at: int | None = 2,
         context_manager: ContextManager | None = None,
         on_trace_event: Callable[[dict[str, Any]], None] | None = None,
+        max_concurrency: int = 1,
+        hooks: RuntimeHooks | None = None,
     ):
         self.trace_dir = Path(trace_dir)
         self.planning_mode = planning_mode
@@ -278,6 +282,101 @@ class TerminalBenchRunner:
         self.loop_warn_at = loop_warn_at
         self.context_manager = context_manager
         self.on_trace_event = on_trace_event
+        self.max_concurrency = max(1, max_concurrency)
+        self.hooks = hooks
+
+    async def _run_single_trial(
+        self,
+        task: TBenchTask,
+        trial_idx: int,
+        provider_factory: Callable[[TBenchTask, int], LLMProvider],
+    ) -> tuple[TrialOutcome, str, str]:
+        cfg = DockerSandboxConfig(
+            image=task.image_tag,
+            workdir=task.workdir,
+            memory_limit=task.memory_limit,
+            cpus=task.cpus,
+            network_mode=task.network_mode,
+            command_timeout=task.command_timeout,
+        )
+        store = StateStore(":memory:")
+        provider: LLMProvider | None = None
+        sandbox = DockerSandbox(cfg)
+        try:
+            await asyncio.to_thread(sandbox.start)
+            provider = provider_factory(task, trial_idx)
+            provider_name = provider.name
+            model_name = provider.model
+            tools = DockerSandboxTools(sandbox)
+            loop_detector = (
+                LoopDetector(
+                    max_identical_calls=self.loop_detector_limit,
+                    warn_at=self.loop_warn_at
+                    if self.loop_warn_at and self.loop_warn_at < self.loop_detector_limit
+                    else None,
+                )
+                if self.loop_detector_limit
+                else None
+            )
+            # Clone ContextManager per trial so concurrent trials have isolated token calibration.
+            trial_ctx = (
+                ContextManager(
+                    self.context_manager.budget,
+                    summarizer=self.context_manager.summarizer,
+                )
+                if self.context_manager is not None
+                else None
+            )
+            max_steps = self.max_steps_override or task.max_steps
+            runtime = AgentRuntime(
+                provider,
+                tools,
+                max_steps=max_steps,
+                trace_dir=self.trace_dir,
+                state_store=store,
+                planning_mode=self.planning_mode,
+                llm_retry=self.llm_retry,
+                tool_retry=self.tool_retry,
+                loop_detector=loop_detector,
+                context_manager=trial_ctx,
+                on_trace_event=self.on_trace_event,
+                hooks=self.hooks,
+            )
+            run_id = f"tbench-{task.name}-t{trial_idx}-{uuid.uuid4().hex[:6]}"
+            result = await runtime.run(
+                task.instruction, run_id=run_id, workspace=task.workdir
+            )
+            passed, reason = await _run_hidden_tests(sandbox, task)
+
+            summary: TraceSummary | None = (
+                analyze_trace(result.trace_path) if result.trace_path else None
+            )
+            outcome = TrialOutcome(
+                task_name=task.name,
+                trial_index=trial_idx,
+                passed=passed,
+                verify_reason=reason,
+                run_id=result.run_id,
+                status=result.status,
+                steps=result.steps,
+                duration_ms=summary.duration_ms if summary else 0.0,
+                total_tokens=result.usage.total_tokens,
+                cached_tokens=result.usage.cached_tokens,
+                estimated_cost_usd=summary.estimated_cost_usd if summary else 0.0,
+                tool_calls=summary.tool_calls if summary else 0,
+                tool_errors=summary.tool_errors if summary else 0,
+                tool_accuracy=summary.tool_accuracy if summary else 1.0,
+                retries=(summary.llm_retries + summary.tool_retries) if summary else 0,
+                had_failure=summary.had_failure if summary else False,
+                recovered_from_failure=summary.recovered_from_failure if summary else False,
+                trace_path=result.trace_path,
+            )
+            return outcome, provider_name, model_name
+        finally:
+            await asyncio.to_thread(sandbox.stop)
+            if provider is not None and hasattr(provider, "aclose"):
+                await provider.aclose()
+            store.close()
 
     async def run(
         self,
@@ -289,86 +388,33 @@ class TerminalBenchRunner:
         if trials < 1:
             raise ValueError("trials must be >= 1")
 
-        outcomes: list[TrialOutcome] = []
-        provider_name = ""
-        model_name = ""
-
+        # Build Docker images once per task before launching concurrent trials.
+        built: set[str] = set()
         for task in tasks:
-            _build_task_images(task)
-            cfg = DockerSandboxConfig(
-                image=task.image_tag,
-                workdir=task.workdir,
-                memory_limit=task.memory_limit,
-                cpus=task.cpus,
-                network_mode=task.network_mode,
-                command_timeout=task.command_timeout,
+            if task.image_tag not in built:
+                _build_task_images(task)
+                built.add(task.image_tag)
+
+        jobs = [(task, trial_idx) for task in tasks for trial_idx in range(1, trials + 1)]
+        if self.max_concurrency <= 1 or len(jobs) <= 1:
+            results = [
+                await self._run_single_trial(task, trial_idx, provider_factory)
+                for task, trial_idx in jobs
+            ]
+        else:
+            sem = asyncio.Semaphore(self.max_concurrency)
+
+            async def _bounded(task: TBenchTask, trial_idx: int) -> tuple[TrialOutcome, str, str]:
+                async with sem:
+                    return await self._run_single_trial(task, trial_idx, provider_factory)
+
+            results = list(
+                await asyncio.gather(*(_bounded(task, trial_idx) for task, trial_idx in jobs))
             )
 
-            for trial_idx in range(1, trials + 1):
-                store = StateStore(":memory:")
-                try:
-                    with DockerSandbox(cfg) as sandbox:
-                        provider = provider_factory(task, trial_idx)
-                        provider_name = provider.name
-                        model_name = provider.model
-                        tools = DockerSandboxTools(sandbox)
-                        loop_detector = (
-                            LoopDetector(
-                                max_identical_calls=self.loop_detector_limit,
-                                warn_at=self.loop_warn_at
-                                if self.loop_warn_at and self.loop_warn_at < self.loop_detector_limit
-                                else None,
-                            )
-                            if self.loop_detector_limit
-                            else None
-                        )
-                        max_steps = self.max_steps_override or task.max_steps
-                        runtime = AgentRuntime(
-                            provider,
-                            tools,
-                            max_steps=max_steps,
-                            trace_dir=self.trace_dir,
-                            state_store=store,
-                            planning_mode=self.planning_mode,
-                            llm_retry=self.llm_retry,
-                            tool_retry=self.tool_retry,
-                            loop_detector=loop_detector,
-                            context_manager=self.context_manager,
-                            on_trace_event=self.on_trace_event,
-                        )
-                        run_id = f"tbench-{task.name}-t{trial_idx}-{uuid.uuid4().hex[:6]}"
-                        result = await runtime.run(
-                            task.instruction, run_id=run_id, workspace=task.workdir
-                        )
-                        passed, reason = await _run_hidden_tests(sandbox, task)
-
-                        summary: TraceSummary | None = (
-                            analyze_trace(result.trace_path) if result.trace_path else None
-                        )
-                        outcomes.append(
-                            TrialOutcome(
-                                task_name=task.name,
-                                trial_index=trial_idx,
-                                passed=passed,
-                                verify_reason=reason,
-                                run_id=result.run_id,
-                                status=result.status,
-                                steps=result.steps,
-                                duration_ms=summary.duration_ms if summary else 0.0,
-                                total_tokens=result.usage.total_tokens,
-                                cached_tokens=result.usage.cached_tokens,
-                                estimated_cost_usd=summary.estimated_cost_usd if summary else 0.0,
-                                tool_calls=summary.tool_calls if summary else 0,
-                                tool_errors=summary.tool_errors if summary else 0,
-                                tool_accuracy=summary.tool_accuracy if summary else 1.0,
-                                retries=(summary.llm_retries + summary.tool_retries) if summary else 0,
-                                had_failure=summary.had_failure if summary else False,
-                                recovered_from_failure=summary.recovered_from_failure if summary else False,
-                                trace_path=result.trace_path,
-                            )
-                        )
-                finally:
-                    store.close()
+        outcomes = [item[0] for item in results]
+        provider_name = results[-1][1] if results else ""
+        model_name = results[-1][2] if results else ""
 
         return EvalReport(
             provider_name=provider_name,

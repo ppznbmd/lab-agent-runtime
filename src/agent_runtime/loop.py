@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .context import ContextManager, register_history_tools
+from .hooks import RuntimeHooks
 from .planner import (
     INCREMENTAL_PLANNING_INSTRUCTIONS,
     UPFRONT_PLANNER_PROMPT,
@@ -21,13 +22,14 @@ from .planner import (
 from .provider import LLMProvider
 from .resilience import LoopDetector, RetryPolicy, is_transient_llm_error
 from .state import ExecutionState, StateStore, ToolExecutionRecord
-from .tool_layer import ToolExecutor, ToolPermission, ToolRegistry
+from .tool_layer import ToolErrorCode, ToolExecutor, ToolPermission, ToolRegistry
 from .trace import TraceWriter
 from .types import Message, ModelResponse, RunResult, ToolCall, ToolResult, ToolSpec, Usage
 
 DEFAULT_SYSTEM_PROMPT = """You are an autonomous software engineering agent operating inside an isolated workspace.
 Guidelines:
 - Focus strictly on the workspace files and the specification; do not waste steps searching unrelated system directories for hidden grading tests.
+- Prefer `find_files`, `grep`, and paginated `read_file` (`offset`/`limit`) to locate code quickly instead of verbose shell exploration.
 - Reproduce bugs early with small scripts or tests in `/tmp`, then apply surgical edits with `edit_file` (or `write_file` for new files).
 - Verify all edge cases before finishing, then reply with a concise summary of what you changed and verified."""
 
@@ -50,6 +52,8 @@ class AgentRuntime:
         loop_detector: LoopDetector | None = None,
         context_manager: ContextManager | None = None,
         on_trace_event: Callable[[dict[str, Any]], None] | None = None,
+        max_parallel_tools: int = 8,
+        hooks: RuntimeHooks | None = None,
     ):
         self.provider = provider
         self.tools = tools
@@ -63,6 +67,8 @@ class AgentRuntime:
         self.loop_detector = loop_detector
         self.context_manager = context_manager
         self.on_trace_event = on_trace_event
+        self.max_parallel_tools = max(1, max_parallel_tools)
+        self.hooks = hooks
 
         self._active_state: ExecutionState | None = None
         self._active_tracer: TraceWriter | None = None
@@ -167,6 +173,8 @@ class AgentRuntime:
         self._plan_holder.plan = None
         if self.loop_detector is not None:
             self.loop_detector.reset()
+        if self.context_manager is not None:
+            self.context_manager.reset_calibration()
 
         tool_specs = self.tools.specs()
         if tracer:
@@ -247,6 +255,8 @@ class AgentRuntime:
         self._plan_holder.plan = state.plan
         if self.loop_detector is not None:
             self.loop_detector.reset()
+        if self.context_manager is not None:
+            self.context_manager.reset_calibration()
 
         if tracer:
             tracer.record(
@@ -305,7 +315,7 @@ class AgentRuntime:
                 last_exc = exc
                 if attempt >= policy.max_attempts or not is_transient_llm_error(exc):
                     raise
-                delay = policy.delay_for(attempt)
+                delay = policy.delay_for(attempt, exc=exc)
                 if tracer:
                     tracer.record(
                         "llm_retry",
@@ -330,50 +340,73 @@ class AgentRuntime:
         policy = self.tool_retry or RetryPolicy(max_attempts=1)
         started = time.perf_counter()
 
+        effective_tc = tc
+        if self.hooks is not None:
+            effective_tc, denial = await self.hooks.run_before_tool(step, tc)
+            if denial is not None:
+                if tracer:
+                    tracer.record(
+                        "tool_blocked_by_hook",
+                        step=step,
+                        call_id=tc.id,
+                        name=tc.name,
+                        reason=denial,
+                    )
+                blocked = ToolResult(
+                    call_id=tc.id,
+                    name=tc.name,
+                    output=f"Tool '{tc.name}' blocked by runtime hook: {denial}",
+                    is_error=True,
+                    error_code=ToolErrorCode.PERMISSION_DENIED,
+                )
+                blocked = await self.hooks.run_after_tool(step, effective_tc, blocked)
+                return blocked, round((time.perf_counter() - started) * 1000, 1)
+
+        final_result: ToolResult | None = None
         for attempt in range(1, policy.max_attempts + 1):
-            result = await self.tools.execute(tc)
+            result = await self.tools.execute(effective_tc)
             if not result.is_error:
-                return result, round((time.perf_counter() - started) * 1000, 1)
+                final_result = result
+                break
 
             retryable_code = (
                 result.error_code is not None
                 and result.error_code in policy.retryable_error_codes
             )
             if not retryable_code or attempt >= policy.max_attempts:
-                return result, round((time.perf_counter() - started) * 1000, 1)
+                final_result = result
+                break
 
-            if not self._tool_is_idempotent(tc.name):
+            if not self._tool_is_idempotent(effective_tc.name):
                 if tracer:
                     tracer.record(
                         "tool_retry_skipped",
                         step=step,
-                        call_id=tc.id,
-                        name=tc.name,
+                        call_id=effective_tc.id,
+                        name=effective_tc.name,
                         error_code=result.error_code,
                         reason="tool is not marked idempotent; refusing blind retry",
                     )
-                return (
-                    ToolResult(
-                        call_id=result.call_id,
-                        name=result.name,
-                        output=(
-                            f"{result.output}\n"
-                            "[runtime notice: automatic retry skipped because this tool is "
-                            "not idempotent; verify external state before retrying]"
-                        ),
-                        is_error=True,
-                        error_code=result.error_code,
+                final_result = ToolResult(
+                    call_id=result.call_id,
+                    name=result.name,
+                    output=(
+                        f"{result.output}\n"
+                        "[runtime notice: automatic retry skipped because this tool is "
+                        "not idempotent; verify external state before retrying]"
                     ),
-                    round((time.perf_counter() - started) * 1000, 1),
+                    is_error=True,
+                    error_code=result.error_code,
                 )
+                break
 
             delay = policy.delay_for(attempt)
             if tracer:
                 tracer.record(
                     "tool_retry",
                     step=step,
-                    call_id=tc.id,
-                    name=tc.name,
+                    call_id=effective_tc.id,
+                    name=effective_tc.name,
                     attempt=attempt,
                     max_attempts=policy.max_attempts,
                     delay_s=delay,
@@ -382,7 +415,61 @@ class AgentRuntime:
             if delay > 0:
                 await asyncio.sleep(delay)
 
-        raise RuntimeError("Unreachable retry loop exit")
+        assert final_result is not None
+        if self.hooks is not None:
+            final_result = await self.hooks.run_after_tool(step, effective_tc, final_result)
+        return final_result, round((time.perf_counter() - started) * 1000, 1)
+
+    def _is_parallel_safe_tool(self, name: str) -> bool:
+        if self.max_parallel_tools <= 1 or not isinstance(self.tools, ToolRegistry):
+            return False
+        tdef = self.tools.get(name)
+        return (
+            tdef is not None
+            and tdef.permission == ToolPermission.READ
+            and tdef.idempotent
+        )
+
+    def _record_tool_outcome(
+        self,
+        *,
+        run_id: str,
+        step: int,
+        tc: ToolCall,
+        result: ToolResult,
+        tool_ms: float,
+        tracer: TraceWriter | None,
+        parallel: bool = False,
+    ) -> None:
+        if self.state_store is not None:
+            self.state_store.record_tool_result(
+                run_id,
+                ToolExecutionRecord(
+                    step=step,
+                    call_id=tc.id,
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                    output=result.output,
+                    is_error=result.is_error,
+                    error_code=result.error_code,
+                    duration_ms=tool_ms,
+                ),
+            )
+
+        if tracer:
+            tracer.record(
+                "tool_call",
+                step=step,
+                call_id=tc.id,
+                name=tc.name,
+                arguments=tc.arguments,
+                duration_ms=tool_ms,
+                is_error=result.is_error,
+                error_code=result.error_code,
+                output_preview=result.output[:500],
+                output_chars=len(result.output),
+                parallel=parallel,
+            )
 
     async def _execute_tool_calls(
         self,
@@ -395,8 +482,11 @@ class AgentRuntime:
     ) -> list[ToolResult]:
         results: list[ToolResult] = []
         reusable = reusable or {}
+        idx = 0
+        total = len(tool_calls)
 
-        for tc in tool_calls:
+        while idx < total:
+            tc = tool_calls[idx]
             if tc.id in reusable:
                 prev = reusable[tc.id]
                 results.append(prev.to_tool_result())
@@ -409,41 +499,62 @@ class AgentRuntime:
                         is_error=prev.is_error,
                         error_code=prev.error_code,
                     )
+                idx += 1
                 continue
+
+            # Batch contiguous parallel-safe READ tool calls so they execute concurrently
+            # while WRITE/EXEC/non-idempotent calls remain strict ordering barriers.
+            if self._is_parallel_safe_tool(tc.name):
+                batch: list[ToolCall] = [tc]
+                j = idx + 1
+                while (
+                    j < total
+                    and tool_calls[j].id not in reusable
+                    and self._is_parallel_safe_tool(tool_calls[j].name)
+                ):
+                    batch.append(tool_calls[j])
+                    j += 1
+
+                if len(batch) > 1:
+                    sem = asyncio.Semaphore(self.max_parallel_tools)
+
+                    async def _run_bounded(call: ToolCall) -> tuple[ToolResult, float]:
+                        async with sem:
+                            return await self._execute_single_tool_with_retry(
+                                call, step=step, tracer=tracer
+                            )
+
+                    batch_outcomes = await asyncio.gather(
+                        *(_run_bounded(call) for call in batch)
+                    )
+                    for call, (result, tool_ms) in zip(batch, batch_outcomes):
+                        results.append(result)
+                        self._record_tool_outcome(
+                            run_id=run_id,
+                            step=step,
+                            tc=call,
+                            result=result,
+                            tool_ms=tool_ms,
+                            tracer=tracer,
+                            parallel=True,
+                        )
+                    idx = j
+                    continue
 
             result, tool_ms = await self._execute_single_tool_with_retry(
                 tc, step=step, tracer=tracer
             )
             results.append(result)
-
-            if self.state_store is not None:
-                self.state_store.record_tool_result(
-                    run_id,
-                    ToolExecutionRecord(
-                        step=step,
-                        call_id=tc.id,
-                        tool_name=tc.name,
-                        arguments=tc.arguments,
-                        output=result.output,
-                        is_error=result.is_error,
-                        error_code=result.error_code,
-                        duration_ms=tool_ms,
-                    ),
-                )
-
-            if tracer:
-                tracer.record(
-                    "tool_call",
-                    step=step,
-                    call_id=tc.id,
-                    name=tc.name,
-                    arguments=tc.arguments,
-                    duration_ms=tool_ms,
-                    is_error=result.is_error,
-                    error_code=result.error_code,
-                    output_preview=result.output[:500],
-                    output_chars=len(result.output),
-                )
+            self._record_tool_outcome(
+                run_id=run_id,
+                step=step,
+                tc=tc,
+                result=result,
+                tool_ms=tool_ms,
+                tracer=tracer,
+                parallel=False,
+            )
+            idx += 1
 
         return results
 
@@ -468,6 +579,8 @@ class AgentRuntime:
                     # so subsequent steps keep a stable prompt prefix for prompt caching,
                     # while full raw history remains durable in StateStore.
                     messages = compacted_messages
+                    if self.hooks is not None:
+                        await self.hooks.run_on_compaction(step, compaction)
                     if tracer:
                         tracer.record(
                             "context_compacted",
@@ -475,10 +588,15 @@ class AgentRuntime:
                             **compaction.to_dict(),
                         )
 
+            llm_messages = (
+                await self.hooks.run_before_llm(step, list(messages))
+                if self.hooks is not None
+                else messages
+            )
             llm_started = time.perf_counter()
             try:
                 response = await self._complete_with_retry(
-                    messages, tool_specs, step=step, tracer=tracer
+                    llm_messages, tool_specs, step=step, tracer=tracer
                 )
             except Exception as exc:
                 duration_ms = round((time.perf_counter() - llm_started) * 1000, 1)
@@ -515,6 +633,10 @@ class AgentRuntime:
             llm_ms = round((time.perf_counter() - llm_started) * 1000, 1)
             state.step = step
             state.usage.add(response.usage)
+            if self.context_manager is not None and response.usage.prompt_tokens > 0:
+                self.context_manager.observe_prompt_usage(messages, response.usage.prompt_tokens)
+            if self.hooks is not None:
+                await self.hooks.run_after_llm(step, response)
 
             if tracer:
                 tracer.record(
@@ -626,13 +748,14 @@ class AgentRuntime:
             )
 
             # A successful write/edit mutates workspace state, so re-running the
-            # same test command afterwards is normal edit->test iteration, not a loop.
+            # same test command afterwards is normal edit->test iteration, not an
+            # identical-call loop (while cycle history still catches oscillations).
             if self.loop_detector is not None and isinstance(self.tools, ToolRegistry):
                 for r in results:
                     if not r.is_error:
                         tdef = self.tools.get(r.name)
                         if tdef is not None and tdef.permission == ToolPermission.WRITE:
-                            self.loop_detector.reset()
+                            self.loop_detector.reset_identical()
                             break
 
             # Inject non-fatal runtime nudges (loop warnings or step budget notices)

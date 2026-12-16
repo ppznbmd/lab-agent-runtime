@@ -167,12 +167,17 @@ async def test_command_timeout_kills_process_group(tmp_path: Path) -> None:
 
 
 async def test_output_truncation(tmp_path: Path) -> None:
-    (tmp_path / "big.txt").write_text("x" * 500, encoding="utf-8")
-    tools = SandboxTools(tmp_path, max_output_chars=100)
+    payload = "START_MARKER\n" + ("x" * 500) + "\nEND_TRACEBACK_MARKER"
+    (tmp_path / "big.txt").write_text(payload, encoding="utf-8")
+    tools = SandboxTools(tmp_path, max_output_chars=120)
 
-    res = await tools.execute(ToolCall(id="1", name="read_file", arguments={"path": "big.txt"}))
+    res = await tools.execute(
+        ToolCall(id="1", name="read_file", arguments={"path": "big.txt", "line_numbers": False})
+    )
     assert res.is_error is False
-    assert "[output truncated: omitted 400 of 500 chars]" in res.output
+    assert "START_MARKER" in res.output
+    assert "END_TRACEBACK_MARKER" in res.output
+    assert f"[output truncated: omitted {len(payload) - 120} of {len(payload)} chars]" in res.output
 
 
 async def test_agent_recovers_from_validation_error_and_records_error_code(tmp_path: Path) -> None:

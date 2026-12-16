@@ -51,7 +51,32 @@ async def test_docker_sandbox_tools_roundtrip_timeout_and_cleanup() -> None:
 
         r = await tools.execute(ToolCall(id="2", name="read_file", arguments={"path": "sub/hello.txt"}))
         assert not r.is_error
-        assert r.output == "hello from container\n"
+        assert r.output == "1 | hello from container"
+
+        r_raw = await tools.execute(
+            ToolCall(id="2b", name="read_file", arguments={"path": "sub/hello.txt", "line_numbers": False})
+        )
+        assert not r_raw.is_error
+        assert r_raw.output == "hello from container\n"
+
+        g = await tools.execute(ToolCall(id="2c", name="grep", arguments={"pattern": "container"}))
+        assert not g.is_error
+        assert "sub/hello.txt:1: hello from container" in g.output
+
+        ff = await tools.execute(ToolCall(id="2d", name="find_files", arguments={"pattern": "*.txt"}))
+        assert not ff.is_error
+        assert "sub/hello.txt" in ff.output
+
+        ed = await tools.execute(
+            ToolCall(
+                id="2e",
+                name="edit_file",
+                arguments={"path": "sub/hello.txt", "target": "container", "replacement": "docker"},
+            )
+        )
+        assert not ed.is_error
+        assert "-hello from container" in ed.output
+        assert "+hello from docker" in ed.output
 
         ls = await tools.execute(ToolCall(id="3", name="list_dir", arguments={"path": "sub"}))
         assert not ls.is_error
